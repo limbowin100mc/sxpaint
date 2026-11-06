@@ -52,7 +52,7 @@ For Claude Desktop, Cursor and other clients, see **AI → Connect an AI** in th
 - Transparent selection; cut, copy and paste with the system clipboard; paste as a new layer; crop to selection.
 
 **Text**
-- Typed directly on the canvas, using any installed font.
+- Typed directly on the canvas, in a choice of 18 fonts (the bundled ones plus common system fonts).
 - Bold, italic, underline, strikethrough, alignment and an optional background fill.
 
 **Layers**
