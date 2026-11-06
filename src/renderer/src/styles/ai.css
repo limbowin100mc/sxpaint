@@ -1,0 +1,77 @@
+/* Connect an AI dialog. */
+
+.connect-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  box-shadow: inset 0 0 0 1px var(--line-soft);
+}
+
+.connect-status[data-connected='true'] {
+  background: var(--ai-soft);
+  box-shadow: none;
+  color: var(--ai);
+  font-weight: 600;
+}
+
+.connect-status__dot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--ink-3);
+}
+
+.connect-status[data-connected='true'] .connect-status__dot {
+  background: var(--ai);
+  box-shadow: 0 0 0 4px var(--ai-soft);
+}
+
+.connect-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.connect-section__title {
+  margin: 0;
+  font-size: var(--fs-sm);
+  font-weight: 650;
+}
+
+.connect-section__hint {
+  margin: 0;
+  color: var(--ink-2);
+  max-width: 64ch;
+}
+
+.prompt-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.prompt-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 6px 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: 999px;
+  background: var(--panel-2);
+  color: var(--ink);
+  text-align: left;
+}
+
+.prompt-chip:hover {
+  background: var(--hover);
+}
+
+.prompt-chip svg {
+  flex: none;
+  color: var(--ink-3);
+}

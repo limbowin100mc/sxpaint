@@ -1,0 +1,115 @@
+/* Filter and image-size dialogs. Builds on the kit classes in app.css. */
+
+.filter-params {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.filter-params .toggle {
+  padding: 2px 0;
+}
+
+.dialog-fieldset {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.dialog-fieldset + .dialog-fieldset {
+  padding-top: 14px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.dialog-fieldset legend {
+  padding: 0;
+  margin-bottom: 10px;
+  font-weight: 620;
+}
+
+.field__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.field__row .input {
+  flex: 1;
+  width: 100%;
+  font-variant-numeric: tabular-nums;
+}
+
+.field__unit {
+  color: var(--ink-3);
+  min-width: 18px;
+}
+
+.size-readout {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  box-shadow: inset 0 0 0 1px var(--line-soft);
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.size-readout strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.dialog-error {
+  color: var(--danger);
+}
+
+.canvas-size {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 18px;
+  align-items: start;
+}
+
+.canvas-size__fields {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.anchor-grid button {
+  display: grid;
+  place-items: center;
+  padding: 0;
+  color: var(--ink-3);
+}
+
+.anchor-grid button:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.anchor-grid button[aria-pressed='true'] {
+  color: var(--panel);
+}
+
+.anchor-grid__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.swatch-dot {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border-radius: var(--r-xs);
+  box-shadow: inset 0 0 0 1px rgba(128, 128, 128, 0.45);
+}

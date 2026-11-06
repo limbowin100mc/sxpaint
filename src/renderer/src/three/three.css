@@ -1,0 +1,163 @@
+/* 3D tool and panel. Builds on the tokens in styles/app.css. */
+
+.three-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px 0 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-sm);
+  background: var(--raised);
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+
+.three-toggle:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.three-toggle[aria-pressed='true'] {
+  border-color: var(--pigment-ring);
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--pigment-ring);
+}
+
+.shape-grid {
+  grid-template-columns: repeat(5, 64px);
+}
+
+.shape-grid .picker-grid__item {
+  padding: 8px 4px 6px;
+}
+
+/* ── Panel ─────────────────────────────────────────────────────────────── */
+
+.three-panel {
+  flex: 0 1 auto;
+  min-height: 150px;
+  max-height: 46%;
+  overflow: hidden;
+}
+
+.three-panel__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.three-list {
+  padding: 0 6px 6px;
+}
+
+.three-row {
+  display: grid;
+  grid-template-columns: 18px 1fr auto;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 4px 0 8px;
+  border-radius: var(--r-sm);
+  color: var(--ink-2);
+}
+
+.three-row:hover {
+  background: var(--panel-2);
+  color: var(--ink);
+}
+
+.three-row[data-active='true'] {
+  background: var(--raised);
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--line-soft);
+}
+
+.three-row__name {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.three-row__name span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.three-row__dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex: none;
+  box-shadow: inset 0 0 0 1px rgba(128, 128, 128, 0.4);
+}
+
+.three-row .icon-btn {
+  opacity: 0;
+}
+
+.three-row:hover .icon-btn,
+.three-row[data-active='true'] .icon-btn,
+.three-row .icon-btn:focus-visible {
+  opacity: 1;
+}
+
+.three-empty {
+  padding: 4px 14px 14px;
+  color: var(--ink-3);
+  max-width: 36ch;
+}
+
+.three-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.three-section__title {
+  font-weight: 620;
+}
+
+.three-color {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.three-color__swatch {
+  width: 30px;
+  height: 30px;
+  flex: none;
+  border: 0;
+  padding: 0;
+  border-radius: var(--r-sm);
+  box-shadow: 0 0 0 1px var(--line), inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+}
+
+.three-color .btn {
+  flex: 1;
+}
+
+.three-row-buttons {
+  display: flex;
+  gap: 6px;
+}
+
+.three-row-buttons .btn {
+  flex: 1;
+}
+
+.three-footer {
+  display: flex;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.three-footer .btn {
+  flex: 1;
+}
