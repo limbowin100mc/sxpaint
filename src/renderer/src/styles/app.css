@@ -139,12 +139,13 @@ button {
 
 .app {
   display: grid;
-  grid-template-rows: var(--titlebar-h) var(--options-h) 1fr auto;
+  grid-template-rows: var(--titlebar-h) var(--options-h) minmax(0, 1fr) auto auto;
   grid-template-columns: var(--rail-w) 1fr var(--dock-w);
   grid-template-areas:
     'title title title'
     'options options options'
     'rail stage dock'
+    'timeline timeline timeline'
     'status status status';
   height: 100%;
 }
@@ -556,6 +557,16 @@ button {
   font-size: var(--fs-lg);
   font-weight: 650;
   pointer-events: none;
+  align-content: center;
+  gap: 6px;
+  text-align: center;
+}
+
+.drop-hint small {
+  color: var(--ink-2);
+  font-family: var(--font-ui);
+  font-size: var(--fs-sm);
+  font-weight: 500;
 }
 
 /* Text tool's live editor. */
@@ -737,6 +748,13 @@ button {
 .tabs__tab[aria-selected='true'] {
   background: var(--raised);
   color: var(--ink);
+}
+
+.tabs__count {
+  margin-left: 6px;
+  color: var(--ink-3);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
 }
 
 /* ── Color panel ───────────────────────────────────────────────────────── */
@@ -1123,6 +1141,30 @@ button {
 .status__zoom input[type='range'] {
   width: 120px;
   accent-color: var(--pigment-ring);
+}
+
+.status__motion {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px;
+  border: 0;
+  border-left: 1px solid var(--line-soft);
+  background: transparent;
+  color: var(--ink-2);
+  font-size: var(--fs-xs);
+  font-weight: 560;
+}
+
+.status__motion:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.status__motion[aria-pressed='true'] {
+  background: var(--raised);
+  color: var(--ink);
+  box-shadow: inset 0 2px 0 var(--pigment-ring);
 }
 
 .status__ai {

@@ -52,14 +52,66 @@
 }
 
 .three-row {
-  display: grid;
-  grid-template-columns: 18px 1fr auto;
+  display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   height: 32px;
-  padding: 0 4px 0 8px;
+  padding: 0 4px 0 4px;
   border-radius: var(--r-sm);
   color: var(--ink-2);
+}
+
+.three-row > svg {
+  flex: none;
+}
+
+.three-row__fold {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 14px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink-3);
+  cursor: pointer;
+}
+
+.three-row__fold:hover {
+  color: var(--ink);
+}
+
+.three-row__actions {
+  display: flex;
+  flex: none;
+  gap: 1px;
+}
+
+.three-row[data-picked='true'] {
+  box-shadow: inset 0 0 0 1px var(--line-soft);
+}
+
+.three-row-buttons--list {
+  padding: 0 10px 6px;
+}
+
+.three-row-buttons--wrap {
+  flex-wrap: wrap;
+}
+
+.three-hdri {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  color: var(--ink-2);
+}
+
+.three-hdri span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .three-row:hover {
@@ -75,6 +127,7 @@
 
 .three-row__name {
   display: flex;
+  flex: 1;
   align-items: center;
   gap: 7px;
   min-width: 0;
@@ -100,8 +153,13 @@
 
 .three-row:hover .icon-btn,
 .three-row[data-active='true'] .icon-btn,
-.three-row .icon-btn:focus-visible {
+.three-row .icon-btn:focus-visible,
+.three-row .icon-btn.is-on {
   opacity: 1;
+}
+
+.three-row[data-hidden='true'] .three-row__name {
+  opacity: 0.45;
 }
 
 .three-empty {
@@ -160,4 +218,56 @@
 
 .three-footer .btn {
   flex: 1;
+}
+
+/* Modifier stack */
+.three-mods {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+.three-mods__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.three-mod {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+}
+.three-mod[data-off='true'] .three-mod__name {
+  opacity: 0.5;
+  text-decoration: line-through;
+}
+.three-mod__row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.three-mod__name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.three-mod__fields {
+  display: flex;
+  gap: 4px;
+}
+.three-mod__fields > * {
+  flex: 1;
+  min-width: 0;
+}
+.three-mods__issue {
+  margin: 0;
+  font-size: 11px;
+  color: var(--danger);
 }

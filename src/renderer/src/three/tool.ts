@@ -7,9 +7,9 @@ import { editor, type Tool, type ToolPointer } from '../engine/editor'
 import { newId, type Point } from '../engine/geom'
 import { ui } from '../state/store'
 import { DEFAULT_OBJECT_SIZE, ensureScene, makeDoodle, makePrimitive, naturalSize, sizeFromDrag } from './objects'
-import type { SceneLayer } from './scene-layer'
-import { activeScene, allScenes, commitSceneEdit, sceneEdit, selectedObjectId, threeState } from './state'
-import { SHAPE_LABELS, type ObjectData, type ViewState } from './types'
+import type { NodeTransform, SceneLayer } from './scene-layer'
+import { activeScene, allScenes, commitSceneEdit, sceneEdit, selectNode, selectedNodeId, selectedNodeIds, threeState } from './state'
+import { SHAPE_LABELS, type GroupData, type ObjectData, type ViewState } from './types'
 
 type Grip = 'move' | 'scale-nw' | 'scale-ne' | 'scale-se' | 'scale-sw' | 'rot-z' | 'rot-y' | 'rot-x' | 'depth'
 
@@ -30,8 +30,12 @@ interface Drag {
   scene?: SceneLayer
   id?: string
   before?: string
-  obj?: ObjectData
+  obj?: NodeTransform
+  /** World depth of the node when the drag began. */
+  depth?: number
   box?: ScreenBox
+  /** Orbit drag: pan instead of turning. */
+  pan?: boolean
   view?: ViewState
   points?: Point[]
   readout?: string
@@ -87,7 +91,8 @@ function gripPositions(b: ScreenBox): Record<Exclude<Grip, 'move'>, Point> {
   }
 }
 
-function hitGrip(b: ScreenBox, sx: number, sy: number): Grip | null {
+function hitGrip(b: ScreenBox, sx: number, sy: number, light = false): Grip | null {
+  if (light) return sx >= b.x0 && sx <= b.x1 && sy >= b.y0 && sy <= b.y1 ? 'move' : null
   const g = gripPositions(b)
   for (const k of ['rot-z', 'rot-y', 'rot-x', 'depth'] as const) {
     if (Math.hypot(g[k].x - sx, g[k].y - sy) <= SIDE_RADIUS + 3) return k
@@ -128,6 +133,22 @@ const AXIS_X = new Vector3(1, 0, 0)
 const AXIS_Y = new Vector3(0, 1, 0)
 const AXIS_Z = new Vector3(0, 0, 1)
 
+/** Ctrl while moving snaps to this grid, doc pixels. */
+const SNAP = 10
+
+/**
+ * What a click on an object selects: the outermost group around it, unless
+ * the selection is already that object or a group around it (then that stays,
+ * so a selected group can be dragged). Ctrl reaches the object itself.
+ */
+function clickTarget(scene: SceneLayer, hit: string, e: ToolPointer): string {
+  if (e.ctrl) return hit
+  const chain = [hit, ...scene.ancestors(hit)]
+  const cur = threeState().selectedId
+  if (cur && chain.includes(cur)) return cur
+  return chain[chain.length - 1]
+}
+
 export class ThreeTool implements Tool {
   id = '3d' as const
   private drag: Drag | null = null
@@ -151,10 +172,10 @@ export class ThreeTool implements Tool {
 
   private gripAt(e: ToolPointer): Grip | null {
     const scene = activeScene()
-    const id = selectedObjectId()
+    const id = selectedNodeId()
     if (!scene || !id) return null
     const b = screenBox(scene, id)
-    return b ? hitGrip(b, e.sx, e.sy) : null
+    return b ? hitGrip(b, e.sx, e.sy, scene.nodeKind(id) === 'light') : null
   }
 
   hover(e: ToolPointer): void {
@@ -168,13 +189,14 @@ export class ThreeTool implements Tool {
   down(e: ToolPointer): void {
     const scene = activeScene()
     if (ui().view3d) {
-      if (scene) this.drag = { kind: 'orbit', start: e, last: e, scene, view: { ...scene.view } }
+      // Drag turns the view; Shift-drag (or the right button) slides it.
+      if (scene) this.drag = { kind: 'orbit', start: e, last: e, scene, view: { ...scene.view }, pan: e.shift || e.button === 2 }
       return
     }
     const mode = threeState().mode
     const grip = this.gripAt(e)
-    if (grip && scene) {
-      this.beginGrip(scene, selectedObjectId()!, grip, e)
+    if (grip && scene && !(e.shift && grip === 'move')) {
+      this.beginGrip(scene, selectedNodeId()!, grip, e)
       return
     }
     if (mode === 'insert') {
@@ -185,11 +207,18 @@ export class ThreeTool implements Tool {
       this.drag = { kind: 'doodle', start: e, last: e, points: [{ x: e.x, y: e.y }] }
       return
     }
-    // Select mode: pick on the active layer first, then any other 3D layer.
-    const hitHere = scene?.pick(e.x, e.y)
+    // Select mode: lights first (their markers sit on top), then objects on the
+    // active layer, then any other 3D layer.
+    const lamp = scene?.pickLight(e.x, e.y, 16 / editor.view.zoom)
+    const hitHere = lamp ?? scene?.pick(e.x, e.y)
     if (scene && hitHere) {
-      threeState().set({ selectedId: hitHere })
-      this.beginGrip(scene, hitHere, 'move', e)
+      const target = lamp ?? clickTarget(scene, hitHere, e)
+      if (e.shift) {
+        this.togglePicked(target)
+        return
+      }
+      selectNode(target)
+      this.beginGrip(scene, target, 'move', e)
       editor.invalidateOverlay()
       return
     }
@@ -198,22 +227,52 @@ export class ThreeTool implements Tool {
       const id = other.pick(e.x, e.y)
       if (id) {
         editor.setActiveLayer(other.layer.id)
-        threeState().set({ selectedId: id })
-        this.beginGrip(other, id, 'move', e)
+        const target = clickTarget(other, id, e)
+        selectNode(target)
+        this.beginGrip(other, target, 'move', e)
         editor.invalidateOverlay()
         return
       }
     }
-    if (threeState().selectedId) {
-      threeState().set({ selectedId: null })
+    if (threeState().selectedId && !e.shift) {
+      selectNode(null)
+      editor.invalidateOverlay()
+    }
+  }
+
+  /** Shift-click: adds a node to the selection, or takes it out. */
+  private togglePicked(id: string): void {
+    const st = threeState()
+    if (!st.selectedId) {
+      selectNode(id)
+    } else if (id === st.selectedId) {
+      const [next, ...rest] = st.picked
+      st.set({ selectedId: next ?? null, picked: rest })
+    } else {
+      st.set({ picked: st.picked.includes(id) ? st.picked.filter((x) => x !== id) : [...st.picked, id] })
+    }
+    editor.invalidateOverlay()
+  }
+
+  /** Double-click inside a selected group selects the next group or object in, toward the one under the pointer. */
+  doubleClick(e: ToolPointer): void {
+    const scene = activeScene()
+    if (!scene || ui().view3d || threeState().mode !== 'select') return
+    const hit = scene.pick(e.x, e.y)
+    if (!hit) return
+    const chain = [hit, ...scene.ancestors(hit)]
+    const at = chain.indexOf(threeState().selectedId ?? '')
+    if (at > 0) {
+      selectNode(chain[at - 1])
       editor.invalidateOverlay()
     }
   }
 
   private beginGrip(scene: SceneLayer, id: string, grip: Grip, e: ToolPointer): void {
-    const obj = scene.getObject(id)
+    const obj = scene.nodeTransform(id)
     const box = screenBox(scene, id)
     if (!obj || !box) return
+    if (scene.isLocked(id)) return
     this.drag = {
       kind: 'grip',
       grip,
@@ -222,7 +281,8 @@ export class ThreeTool implements Tool {
       scene,
       id,
       before: scene.snapshot(),
-      obj: JSON.parse(JSON.stringify(obj)) as ObjectData,
+      obj,
+      depth: scene.worldDepth(id),
       box
     }
   }
@@ -231,7 +291,11 @@ export class ThreeTool implements Tool {
     const d = this.drag
     if (!d) return
     d.last = e
-    if (d.kind === 'orbit' && d.scene && d.view) {
+    if (d.kind === 'orbit' && d.scene && d.view && d.pan) {
+      // The view slides with the pointer: canvas pixels at the canvas plane, scaled by the zoom.
+      const k = 1 / Math.max(0.05, d.view.zoom ?? 1)
+      d.scene.setView({ panX: (d.view.panX ?? 0) - (e.x - d.start.x) * k, panY: (d.view.panY ?? 0) - (e.y - d.start.y) * k })
+    } else if (d.kind === 'orbit' && d.scene && d.view) {
       d.scene.setView({ yaw: d.view.yaw - (e.sx - d.start.sx) * 0.4, pitch: d.view.pitch + (e.sy - d.start.sy) * 0.4 })
     } else if (d.kind === 'doodle' && d.points) {
       const last = d.points[d.points.length - 1]
@@ -246,16 +310,24 @@ export class ThreeTool implements Tool {
     const { scene, id, obj, box, grip } = d
     if (!scene || !id || !obj || !box || !grip) return
     const dxDoc = e.x - d.start.x, dyDoc = e.y - d.start.y
+    const put = (patch: Partial<NodeTransform>): void => scene.setNodeTransform(id, patch)
+    const axis = (a: Vector3): Vector3 => scene.localAxis(id, a)
     switch (grip) {
       case 'move': {
-        const k = scene.depthFactor(obj.position.z)
+        const k = scene.depthFactor(d.depth ?? obj.position.z)
         let dx = dxDoc * k, dy = dyDoc * k
         if (e.shift) {
           if (Math.abs(dx) > Math.abs(dy)) dy = 0
           else dx = 0
         }
-        scene.updateObject(id, { position: { ...obj.position, x: obj.position.x + dx, y: obj.position.y + dy } })
-        d.readout = undefined
+        const m = scene.localDelta(id, dx, dy, 0)
+        let x = obj.position.x + m.x, y = obj.position.y + m.y
+        if (e.ctrl) {
+          x = Math.round(x / SNAP) * SNAP
+          y = Math.round(y / SNAP) * SNAP
+        }
+        put({ position: { x, y, z: obj.position.z + m.z } })
+        d.readout = e.ctrl ? `${Math.round(x)}, ${Math.round(y)}` : undefined
         break
       }
       case 'scale-nw':
@@ -264,8 +336,9 @@ export class ThreeTool implements Tool {
       case 'scale-sw': {
         const r0 = Math.hypot(d.start.sx - box.cx, d.start.sy - box.cy) || 1
         const r1 = Math.hypot(e.sx - box.cx, e.sy - box.cy)
-        const k = Math.max(0.05, r1 / r0)
-        scene.updateObject(id, { size: { w: obj.size.w * k, h: obj.size.h * k, d: obj.size.d * k } })
+        let k = Math.max(0.05, r1 / r0)
+        if (e.ctrl) k = Math.max(0.1, Math.round(k * 10) / 10)
+        put({ size: { w: obj.size.w * k, h: obj.size.h * k, d: obj.size.d * k } })
         d.readout = `${Math.round(k * 100)}%`
         break
       }
@@ -274,7 +347,7 @@ export class ThreeTool implements Tool {
         const a1 = Math.atan2(e.sy - box.cy, e.sx - box.cx)
         let delta = a1 - a0
         if (e.shift) delta = Math.round(delta / (Math.PI / 12)) * (Math.PI / 12)
-        scene.updateObject(id, { rotation: rotateWorld(obj.rotation, AXIS_Z, -delta) })
+        put({ rotation: rotateWorld(obj.rotation, axis(AXIS_Z), -delta) })
         d.readout = `${Math.round((delta * 180) / Math.PI)}°`
         break
       }
@@ -283,13 +356,15 @@ export class ThreeTool implements Tool {
         const px = grip === 'rot-y' ? e.sx - d.start.sx : e.sy - d.start.sy
         let delta = px * 0.012
         if (e.shift) delta = Math.round(delta / (Math.PI / 12)) * (Math.PI / 12)
-        scene.updateObject(id, { rotation: rotateWorld(obj.rotation, grip === 'rot-y' ? AXIS_Y : AXIS_X, delta) })
+        put({ rotation: rotateWorld(obj.rotation, axis(grip === 'rot-y' ? AXIS_Y : AXIS_X), delta) })
         d.readout = `${Math.round((delta * 180) / Math.PI)}°`
         break
       }
       case 'depth': {
-        const z = Math.round(obj.position.z - dyDoc * 1.5)
-        scene.updateObject(id, { position: { ...obj.position, z: Math.max(-scene.distance * 3, Math.min(scene.distance * 0.7, z)) } })
+        const depth = d.depth ?? obj.position.z
+        const z = Math.round(Math.max(-scene.distance * 3, Math.min(scene.distance * 0.7, depth - dyDoc * 1.5)))
+        const m = scene.localDelta(id, 0, 0, z - depth)
+        put({ position: { x: obj.position.x + m.x, y: obj.position.y + m.y, z: obj.position.z + m.z } })
         d.readout = `Depth ${z > 0 ? '+' : ''}${z}`
         break
       }
@@ -335,7 +410,7 @@ export class ThreeTool implements Tool {
     const scene = ensureScene()
     const obj = makePrimitive(scene, shape, center, size, { color: this.colorFor(e), finish: st.finish })
     sceneEdit(scene, `Add ${SHAPE_LABELS[shape].toLowerCase()}`, () => scene.addObject(obj))
-    st.set({ selectedId: obj.id })
+    selectNode(obj.id)
   }
 
   private finishDoodle(d: Drag, e: ToolPointer): void {
@@ -350,16 +425,16 @@ export class ThreeTool implements Tool {
     const scene = ensureScene()
     obj.name = obj.name.replace(/\d+$/, String(scene.objects.filter((o) => o.shape === 'doodle').length + 1))
     sceneEdit(scene, 'Add 3D doodle', () => scene.addObject(obj))
-    st.set({ selectedId: obj.id })
+    selectNode(obj.id)
   }
 
   key(e: KeyboardEvent): boolean {
     const scene = activeScene()
-    const id = selectedObjectId()
+    const id = selectedNodeId()
     if (e.key === 'Escape') {
       if (this.cancel()) return true
       if (threeState().selectedId) {
-        threeState().set({ selectedId: null })
+        selectNode(null)
         editor.invalidateOverlay()
         return true
       }
@@ -367,6 +442,11 @@ export class ThreeTool implements Tool {
     }
     if (!scene || !id) return false
     const ctrl = e.ctrlKey || e.metaKey
+    if (ctrl && e.key.toLowerCase() === 'g') {
+      if (e.shiftKey) ungroupSelected()
+      else groupSelected()
+      return true
+    }
     if (e.key === 'Delete' || e.key === 'Backspace') {
       deleteSelectedObject()
       return true
@@ -379,9 +459,10 @@ export class ThreeTool implements Tool {
     const n = nudge[e.key]
     if (n && !ctrl) {
       const step = e.shiftKey ? 10 : 1
-      const o = scene.getObject(id)!
+      const o = scene.nodeTransform(id)!
+      const m = scene.localDelta(id, n[0] * step, n[1] * step, 0)
       sceneEdit(scene, 'Move 3D object', () =>
-        scene.updateObject(id, { position: { ...o.position, x: o.position.x + n[0] * step, y: o.position.y + n[1] * step } })
+        scene.setNodeTransform(id, { position: { x: o.position.x + m.x, y: o.position.y + m.y, z: o.position.z + m.z } })
       )
       editor.invalidateOverlay()
       return true
@@ -459,10 +540,27 @@ export class ThreeTool implements Tool {
     }
     if (ui().view3d) return
     const scene = activeScene()
-    const id = selectedObjectId()
-    if (!scene || !id) return
+    if (!scene) return
+    for (const l of scene.lights) {
+      const p = scene.lightMarker(l.id)
+      if (p) drawLightMarker(ctx, l.kind, editor.docToScreen(p.x, p.y), l.color, l.visible === false, l.id === threeState().selectedId, theme.handleFill, theme.handleStroke)
+    }
+    // Shift-clicked extras get a plain outline.
+    for (const extra of selectedNodeIds().slice(1)) {
+      const eb = screenBox(scene, extra)
+      if (!eb) continue
+      ctx.save()
+      ctx.setLineDash([4, 3])
+      ctx.lineWidth = 1
+      ctx.strokeStyle = theme.handleFill
+      ctx.strokeRect(eb.x0, eb.y0, eb.x1 - eb.x0, eb.y1 - eb.y0)
+      ctx.restore()
+    }
+    const id = selectedNodeId()
+    if (!id) return
     const b = screenBox(scene, id)
     if (!b) return
+    if (scene.nodeKind(id) === 'light') return
 
     ctx.save()
     ctx.lineWidth = 3
@@ -502,6 +600,53 @@ export class ThreeTool implements Tool {
     if (label) drawPill(ctx, label, anchor.x, anchor.y + SIDE_RADIUS + 16, theme.handleStroke, theme.handleFill)
     ctx.restore()
   }
+}
+
+/** A light's marker: a sun with rays, a bulb ring, a spot cone or an area panel. */
+function drawLightMarker(
+  ctx: CanvasRenderingContext2D, kind: string, p: Point, color: string, hidden: boolean, active: boolean, fill: string, ink: string
+): void {
+  ctx.save()
+  ctx.translate(p.x, p.y)
+  ctx.globalAlpha = hidden ? 0.4 : 1
+  ctx.beginPath()
+  ctx.arc(0, 0, 11, 0, Math.PI * 2)
+  ctx.fillStyle = active ? ink : fill
+  ctx.fill()
+  ctx.lineWidth = 1
+  ctx.strokeStyle = ink
+  ctx.stroke()
+  ctx.fillStyle = color
+  ctx.strokeStyle = active ? fill : ink
+  ctx.lineWidth = 1.4
+  ctx.beginPath()
+  if (kind === 'area') {
+    ctx.rect(-5, -4, 10, 8)
+    ctx.fill()
+    ctx.stroke()
+  } else if (kind === 'spot') {
+    ctx.moveTo(-2, -5)
+    ctx.lineTo(2, -5)
+    ctx.lineTo(6, 5)
+    ctx.lineTo(-6, 5)
+    ctx.closePath()
+    ctx.fill()
+    ctx.stroke()
+  } else {
+    ctx.arc(0, 0, kind === 'sun' ? 3.6 : 4.6, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.stroke()
+    if (kind === 'sun') {
+      ctx.beginPath()
+      for (let i = 0; i < 8; i++) {
+        const a = (i / 8) * Math.PI * 2
+        ctx.moveTo(Math.cos(a) * 5.6, Math.sin(a) * 5.6)
+        ctx.lineTo(Math.cos(a) * 8, Math.sin(a) * 8)
+      }
+      ctx.stroke()
+    }
+  }
+  ctx.restore()
 }
 
 function drawSideHandle(ctx: CanvasRenderingContext2D, kind: Grip, p: Point, active: boolean, fill: string, ink: string): void {
@@ -578,27 +723,104 @@ function drawPill(ctx: CanvasRenderingContext2D, text: string, x: number, y: num
 
 // ── Object commands shared by the tool, panel and menus ─────────────────────
 
+function nodeName(scene: SceneLayer, id: string): string {
+  return scene.getObject(id)?.name ?? scene.getGroup(id)?.name ?? scene.getLight(id)?.name ?? '3D object'
+}
+
 export function deleteSelectedObject(): void {
   const scene = activeScene()
-  const id = selectedObjectId()
-  if (!scene || !id) return
-  const name = scene.getObject(id)?.name ?? '3D object'
-  sceneEdit(scene, `Delete ${name.toLowerCase()}`, () => scene.removeObject(id))
-  threeState().set({ selectedId: null })
+  const ids = selectedNodeIds()
+  if (!scene || !ids.length) return
+  const label = ids.length === 1 ? `Delete ${nodeName(scene, ids[0]).toLowerCase()}` : `Delete ${ids.length} 3D items`
+  sceneEdit(scene, label, () => {
+    for (const id of ids) scene.removeNode(id)
+  })
+  selectNode(null)
   editor.invalidateOverlay()
+}
+
+/** Copies an object, or a group with everything in it, offset a little. Returns the copy's id. */
+export function duplicateNode(scene: SceneLayer, id: string): string | null {
+  const offset = (p: { x: number; y: number; z: number }): { x: number; y: number; z: number } => ({ ...p, x: p.x + 24, y: p.y + 24 })
+  const o = scene.getObject(id)
+  if (o) {
+    const copy: ObjectData = JSON.parse(JSON.stringify(o))
+    copy.id = newId('obj')
+    copy.name = `${o.name} copy`
+    copy.position = offset(o.position)
+    // Hidden helpers a boolean uses (a coin's edge cutter, an engraved logo) are the copy's own too, so it looks the same.
+    copy.modifiers = copy.modifiers?.map((m) => {
+      const helper = m.kind === 'boolean' && m.object ? (scene.getObject(m.object) ?? scene.getGroup(m.object)) : undefined
+      const own = helper && helper.visible === false ? duplicateNode(scene, m.object!) : null
+      return { ...m, id: newId('mod'), ...(own ? { object: own } : {}) }
+    })
+    scene.addObject(copy)
+    return copy.id
+  }
+  const g = scene.getGroup(id)
+  if (g) {
+    const ids = new Map<string, string>([[g.id, newId('grp')]])
+    for (const d of scene.descendants(g.id)) ids.set(d, newId(scene.getGroup(d) ? 'grp' : 'obj'))
+    const top: GroupData = { ...JSON.parse(JSON.stringify(g)), id: ids.get(g.id)!, name: `${g.name} copy`, position: offset(g.position) }
+    scene.addGroup(top)
+    for (const d of scene.descendants(g.id)) {
+      const sub = scene.getGroup(d)
+      if (sub) scene.addGroup({ ...JSON.parse(JSON.stringify(sub)), id: ids.get(d)!, parent: ids.get(sub.parent!) })
+    }
+    for (const d of scene.descendants(g.id)) {
+      const obj = scene.getObject(d)
+      if (!obj) continue
+      const copy: ObjectData = { ...JSON.parse(JSON.stringify(obj)), id: ids.get(d)!, parent: ids.get(obj.parent!) }
+      // A boolean on something in the group keeps using the group's own copy of it.
+      copy.modifiers = copy.modifiers?.map((m) => ({ ...m, id: newId('mod'), ...(m.object && ids.has(m.object) ? { object: ids.get(m.object) } : {}) }))
+      scene.addObject(copy)
+    }
+    return top.id
+  }
+  const l = scene.getLight(id)
+  if (l) {
+    const copy = { ...JSON.parse(JSON.stringify(l)), id: newId('light'), name: `${l.name} copy`, position: offset(l.position), target: offset(l.target) }
+    scene.addLight(copy)
+    return copy.id
+  }
+  return null
 }
 
 export function duplicateSelectedObject(): void {
   const scene = activeScene()
-  const id = selectedObjectId()
-  const o = id ? scene?.getObject(id) : undefined
-  if (!scene || !o) return
-  const copy: ObjectData = JSON.parse(JSON.stringify(o))
-  copy.id = newId('obj')
-  copy.name = `${o.name} copy`
-  copy.position = { ...o.position, x: o.position.x + 24, y: o.position.y + 24 }
-  sceneEdit(scene, 'Duplicate 3D object', () => scene.addObject(copy))
-  threeState().set({ selectedId: copy.id })
+  const id = selectedNodeId()
+  if (!scene || !id) return
+  let copy: string | null = null
+  sceneEdit(scene, `Duplicate ${nodeName(scene, id).toLowerCase()}`, () => {
+    copy = duplicateNode(scene, id)
+  })
+  if (copy) selectNode(copy)
+  editor.invalidateOverlay()
+}
+
+/** Groups the selection (Ctrl+G). */
+export function groupSelected(): void {
+  const scene = activeScene()
+  const ids = selectedNodeIds().filter((id) => scene?.nodeKind(id) !== 'light')
+  if (!scene || !ids.length) return
+  let group: GroupData | null = null
+  sceneEdit(scene, 'Group 3D objects', () => {
+    group = scene.makeGroup(ids, `Group ${scene.groups.length + 1}`)
+  })
+  if (group) selectNode((group as GroupData).id)
+  editor.invalidateOverlay()
+}
+
+/** Dissolves the selected group (Ctrl+Shift+G); its children stay selected. */
+export function ungroupSelected(): void {
+  const scene = activeScene()
+  const id = selectedNodeId()
+  if (!scene || !id || !scene.getGroup(id)) return
+  let kids: string[] = []
+  sceneEdit(scene, 'Ungroup 3D objects', () => {
+    kids = scene.ungroup(id)
+  })
+  threeState().set({ selectedId: kids[0] ?? null, picked: kids.slice(1) })
   editor.invalidateOverlay()
 }
 

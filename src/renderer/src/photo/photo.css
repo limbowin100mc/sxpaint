@@ -1,0 +1,352 @@
+/* Photo edit: the Segments panel and the on-canvas highlight. */
+
+.seg-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 8px 6px 12px;
+  flex: none;
+}
+
+.seg-toolbar__summary {
+  flex: 1;
+  min-width: 0;
+  color: var(--ink-3);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.seg-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 10px 0 8px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--raised);
+  color: var(--ink-2);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.seg-pill:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.seg-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 6px 6px;
+}
+
+.seg {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 44px;
+  padding: 0 6px 0 4px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: default;
+  outline: none;
+}
+
+.seg--head {
+  grid-template-columns: 36px minmax(0, 1fr) auto auto;
+  font-weight: 600;
+}
+
+.seg--child {
+  padding-left: 30px;
+}
+
+.seg:hover,
+.seg:focus-visible {
+  background: var(--panel-2);
+}
+
+.seg:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--pigment-ring);
+}
+
+.seg[aria-selected='true'] {
+  background: var(--raised);
+  box-shadow: inset 0 0 0 1px var(--line-soft);
+}
+
+.seg__thumb {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 4px;
+  border-radius: var(--r-md);
+  background: var(--raised);
+  box-shadow: inset 0 0 0 1px var(--line-soft);
+  overflow: hidden;
+}
+
+.seg:hover .seg__thumb,
+.seg[aria-selected='true'] .seg__thumb {
+  background: var(--hover);
+}
+
+.seg__thumb img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  /* Dark cut-outs would vanish on the dark tile without a faint edge. */
+  filter: drop-shadow(0 0 0.5px color-mix(in srgb, var(--ink) 55%, transparent));
+}
+
+.seg__name {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.seg__name > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.seg__kind {
+  flex: none;
+  color: var(--ink-3);
+}
+
+.seg__name input {
+  width: 100%;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--pigment-ring);
+  border-radius: var(--r-xs);
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+  user-select: text;
+}
+
+.seg__count {
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--raised);
+  color: var(--ink-3);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  line-height: 18px;
+  text-align: center;
+}
+
+.seg__chevron {
+  color: var(--ink-3);
+  transition: transform 0.15s var(--ease);
+}
+
+.seg--head[aria-expanded='false'] .seg__chevron {
+  transform: rotate(-90deg);
+}
+
+.seg__actions {
+  display: flex;
+  gap: 1px;
+  opacity: 0;
+}
+
+.seg:hover .seg__actions,
+.seg:focus-within .seg__actions,
+.seg[aria-selected='true'] .seg__actions {
+  opacity: 1;
+}
+
+.seg-hint {
+  flex: 1;
+  padding-right: 4px;
+  color: var(--ink-3);
+  font-size: var(--fs-xs);
+  text-align: right;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ── Empty, working and error states ───────────────────────────────────── */
+
+.seg-state {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 10px 14px 16px;
+}
+
+.seg-state--intro h3 {
+  margin: 6px 0 -6px;
+  font-family: var(--font-display);
+  font-size: var(--fs-lg);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.seg-state--intro p {
+  margin: 0;
+  color: var(--ink-2);
+  line-height: 1.5;
+}
+
+.seg-state__buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.seg-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  width: 100%;
+}
+
+.seg-progress__row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+}
+
+.seg-progress__stage {
+  font-weight: 620;
+}
+
+.seg-progress__pct {
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.seg-progress__bar {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--raised);
+  overflow: hidden;
+}
+
+.seg-progress__bar span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--ai);
+  transition: width 0.2s linear;
+}
+
+.seg-progress__bar[data-pulse='true'] span {
+  width: 35%;
+  animation: seg-slide 1.3s var(--ease) infinite alternate;
+}
+
+.seg-progress__note {
+  min-height: 1.4em;
+  color: var(--ink-3);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+}
+
+.seg-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+
+.seg-skeleton__row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  animation: seg-breathe 1.4s ease-in-out infinite alternate;
+}
+
+.seg-skeleton__row > span:last-child {
+  height: 10px;
+  border-radius: 999px;
+  background: var(--raised);
+}
+
+@keyframes seg-slide {
+  from {
+    transform: translateX(-20%);
+  }
+  to {
+    transform: translateX(210%);
+  }
+}
+
+@keyframes seg-breathe {
+  from {
+    opacity: 0.35;
+  }
+  to {
+    opacity: 0.9;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .seg-progress__bar[data-pulse='true'] span,
+  .seg-skeleton__row {
+    animation: none;
+  }
+}
+
+/* ── Highlight on the canvas ───────────────────────────────────────────── */
+
+.seg-highlight {
+  position: absolute;
+  z-index: 3;
+  pointer-events: none;
+  /* The shadows follow the mask's shape, drawing a crisp outline around it. */
+  filter: drop-shadow(0 0 1px #fff) drop-shadow(0 0 5px var(--ai));
+}
+
+.seg-highlight > span {
+  position: absolute;
+  inset: 0;
+  background: var(--ai);
+  opacity: 0.3;
+  -webkit-mask-size: 100% 100%;
+  mask-size: 100% 100%;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+}
+
+.seg-highlight__label {
+  position: absolute;
+  z-index: 4;
+  transform: translate(-50%, -100%);
+  margin-top: -8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--ai);
+  color: #fff;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+:root[data-theme='dark'] .seg-highlight__label {
+  color: #0d0f2e;
+}

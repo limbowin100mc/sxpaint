@@ -1,5 +1,7 @@
 import type { ReactNode } from 'react'
-import { BoxSelect, Frame, MousePointer2 } from 'lucide-react'
+import { BoxSelect, Clapperboard, Frame, MousePointer2 } from 'lucide-react'
+import { useMotion } from '../motion'
+import { toggleMotion } from '../motion/motion'
 import { editor } from '../engine/editor'
 import { boxBounds } from '../engine/transform'
 import { useAiStatus } from '../engine/ai'
@@ -12,6 +14,7 @@ const ZOOM_MIN = Math.log(0.05), ZOOM_MAX = Math.log(32)
 export function StatusBar(): ReactNode {
   useEditor('cursor', 'selection', 'view', 'doc', 'floating')
   const ai = useAiStatus()
+  const motionOpen = useMotion((s) => s.open)
   const hover = editor.hover
   const inside = hover && hover.x >= 0 && hover.y >= 0 && hover.x < editor.width && hover.y < editor.height
   const sel = editor.floating ? boxBounds(editor.floating.box) : editor.selection?.bounds
@@ -32,6 +35,16 @@ export function StatusBar(): ReactNode {
         <span>{`${editor.width} × ${editor.height} px`}</span>
       </div>
       <div className="status__spacer" />
+      <button
+        type="button"
+        className="status__motion"
+        aria-pressed={motionOpen}
+        onClick={toggleMotion}
+        {...tooltip(motionOpen ? 'Close the Motion timeline' : 'Animate: open the Motion timeline', 'Ctrl+Shift+M', 'top')}
+      >
+        <Clapperboard size={13} />
+        Motion
+      </button>
       <div className="status__zoom">
         <button type="button" className="btn btn--ghost" style={{ height: 22, padding: '0 6px' }} onClick={() => editor.fitToWindow()} {...tooltip('Fit to window', 'Ctrl+0', 'top')}>
           {Math.round(zoom * 100)}%

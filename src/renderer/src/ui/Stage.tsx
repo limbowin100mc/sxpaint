@@ -7,6 +7,8 @@ import { fontString, LINE_HEIGHT } from '../engine/tools/text'
 import { useEditor } from '../hooks/useEditor'
 import { ui, useUi } from '../state/store'
 import { confirmDiscard } from '../app/session'
+import { SegmentHighlight } from '../photo/SegmentHighlight'
+import { openPhotoBytes } from '../photo/segments'
 
 // ── Rulers ────────────────────────────────────────────────────────────────
 
@@ -183,7 +185,8 @@ export function Stage(): ReactNode {
   const view = useRef<HTMLCanvasElement>(null)
   const overlay = useRef<HTMLCanvasElement>(null)
   const showRulers = useUi((s) => s.showRulers)
-  const [dropping, setDropping] = useState(false)
+  // null: nothing dragged over; otherwise whether Shift asks for an insert.
+  const [dropping, setDropping] = useState<'photo' | 'insert' | null>(null)
 
   useEffect(() => {
     const vp = viewport.current, v = view.current, o = overlay.current
@@ -215,13 +218,19 @@ export function Stage(): ReactNode {
 
   const onDrop = async (e: React.DragEvent): Promise<void> => {
     e.preventDefault()
-    setDropping(false)
+    setDropping(null)
     const file = e.dataTransfer.files[0]
     if (!file) return
+    const insert = e.shiftKey
     const bytes = new Uint8Array(await file.arrayBuffer())
     try {
       if (file.name.toLowerCase().endsWith('.sxp')) {
         if (await confirmDiscard()) await openBytes(bytes, file.name, null)
+        return
+      }
+      if (!insert) {
+        // A dropped photo opens as the picture and its segments are found.
+        await openPhotoBytes(bytes, file.name, null)
         return
       }
       const img = await decodeImage(bytes, file.type || undefined)
@@ -239,11 +248,11 @@ export function Stage(): ReactNode {
       onDragOver={(e) => {
         if (e.dataTransfer.types.includes('Files')) {
           e.preventDefault()
-          setDropping(true)
+          setDropping(e.shiftKey ? 'insert' : 'photo')
         }
       }}
       onDragLeave={(e) => {
-        if (!(e.currentTarget as HTMLElement).contains(e.relatedTarget as Node)) setDropping(false)
+        if (!(e.currentTarget as HTMLElement).contains(e.relatedTarget as Node)) setDropping(null)
       }}
       onDrop={onDrop}
     >
@@ -259,7 +268,13 @@ export function Stage(): ReactNode {
         <canvas ref={overlay} className="stage__overlay" />
         <TextEditor />
         <AiCursor />
-        {dropping && <div className="drop-hint">Drop to insert the image</div>}
+        <SegmentHighlight />
+        {dropping && (
+          <div className="drop-hint">
+            <span>{dropping === 'insert' ? 'Drop to insert into this picture' : 'Drop to open the photo and find its segments'}</span>
+            <small>{dropping === 'insert' ? 'Release Shift to open it as a photo instead' : 'Hold Shift to insert it into this picture instead'}</small>
+          </div>
+        )}
       </div>
     </main>
   )

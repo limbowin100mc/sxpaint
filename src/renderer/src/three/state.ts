@@ -11,8 +11,10 @@ export interface ThreeToolState {
   shape: PrimitiveShape
   edge: DoodleEdge
   finish: Finish
-  /** Selected object on the active 3D layer. */
+  /** Selected object, group or light on the active 3D layer. */
   selectedId: string | null
+  /** More nodes selected alongside it (Shift-click), for grouping. */
+  picked: string[]
   /** Bumped when scene contents change, so panels re-render. */
   version: number
   set(patch: Partial<Omit<ThreeToolState, 'set' | 'bump'>>): void
@@ -27,6 +29,7 @@ export const useThreeTool = create<ThreeToolState>()(
       edge: 'soft',
       finish: 'gloss',
       selectedId: null,
+      picked: [],
       version: 0,
       set: (patch) => set(patch),
       bump: () => set((s) => ({ version: s.version + 1 }))
@@ -57,11 +60,38 @@ export function allScenes(): SceneLayer[] {
   return out
 }
 
-/** The selected object id, if it still exists on the active scene. */
+/** The selected object id, if an object (not a group or light) is selected and still exists on the active scene. */
 export function selectedObjectId(): string | null {
   const id = threeState().selectedId
   const scene = activeScene()
   return id && scene?.hasObject(id) ? id : null
+}
+
+/** The selected object, group or light, if it still exists on the active scene. */
+export function selectedNodeId(): string | null {
+  const id = threeState().selectedId
+  const scene = activeScene()
+  return id && scene?.hasNode(id) ? id : null
+}
+
+/** Everything selected: the main selection first, then Shift-clicked extras. */
+export function selectedNodeIds(): string[] {
+  const scene = activeScene()
+  const st = threeState()
+  if (!scene || !st.selectedId) return []
+  return [...new Set([st.selectedId, ...st.picked])].filter((id) => scene.hasNode(id))
+}
+
+/** Selects one node, dropping any extras. */
+export function selectNode(id: string | null): void {
+  threeState().set({ selectedId: id, picked: [] })
+}
+
+/** Called after every recorded scene change (Motion auto-keys 3D edits through it). */
+let sceneEditHook: ((scene: SceneLayer, before: string, after: string) => void) | null = null
+
+export function onSceneEdit(fn: (scene: SceneLayer, before: string, after: string) => void): void {
+  sceneEditHook = fn
 }
 
 /** Records one undoable scene change. */
@@ -79,7 +109,7 @@ export function commitSceneEdit(scene: SceneLayer, label: string, before: string
   const apply = (snap: string): void => {
     scene.load(snap)
     const sel = threeState().selectedId
-    if (sel && !scene.hasObject(sel)) threeState().set({ selectedId: null })
+    if (sel && !scene.hasNode(sel)) threeState().set({ selectedId: null, picked: [] })
     threeState().bump()
     editor.invalidateOverlay()
   }
@@ -89,5 +119,6 @@ export function commitSceneEdit(scene: SceneLayer, label: string, before: string
     undo: () => apply(before),
     redo: () => apply(after)
   })
+  sceneEditHook?.(scene, before, after)
   return true
 }

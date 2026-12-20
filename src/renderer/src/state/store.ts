@@ -56,7 +56,8 @@ export interface ToolOptions {
 
 export type DialogId =
   | 'new' | 'resize' | 'canvas-size' | 'filter' | 'connect-ai' | 'shortcuts'
-  | 'about' | 'unsaved' | 'layer-props' | 'remove-bg'
+  | 'about' | 'unsaved' | 'layer-props' | 'remove-bg' | 'export-motion' | 'export-sidebar'
+  | 'add-generator' | 'load-font'
 
 export interface DialogState {
   id: DialogId
@@ -82,7 +83,7 @@ export interface UiState {
   gridSize: number
   showPixelGrid: boolean
   showStatusBar: boolean
-  rightTab: 'layers' | 'history'
+  rightTab: 'layers' | 'effects' | 'history' | 'segments'
   dialog: DialogState | null
   toasts: Toast[]
   /** Paint 3D's 3D view: orbit the scene instead of editing objects. */

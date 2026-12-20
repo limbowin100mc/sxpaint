@@ -1,6 +1,6 @@
 import { useEffect } from 'react'
 import { contrastRatio, parseColor, toCss, toHex, type RGBA } from '../engine/color'
-import { comboFromEvent, findByCombo } from '../engine/commands'
+import { comboFromEvent, findByCombo, runCommand } from '../engine/commands'
 import { editor } from '../engine/editor'
 import { useUi } from '../state/store'
 
@@ -78,6 +78,12 @@ export function useKeyboard(): void {
           e.preventDefault()
           void cmd.run()
         }
+        return
+      }
+      // Shift+Space plays the animation; Space alone pans.
+      if (e.key === ' ' && e.shiftKey) {
+        e.preventDefault()
+        if (!e.repeat) runCommand('motion.play')
         return
       }
       if (e.key === ' ' && !e.repeat) {

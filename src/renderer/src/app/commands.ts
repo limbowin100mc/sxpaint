@@ -6,6 +6,7 @@ import {
 import { cropTool } from '../engine/tools'
 import { ui, useUi, type SelectMode, type ToolId } from '../state/store'
 import { confirmDiscard } from './session'
+import { analyzeDocument, clearSegments, downloadAllSegments, openPhotoWithDialog, usePhoto } from '../photo/segments'
 
 const hasSelection = (): boolean => !!editor.selection || !!editor.floating
 const paintable = (): boolean => editor.canPaint(editor.activeLayer, true)
@@ -208,6 +209,12 @@ export function registerAppCommands(): void {
     { id: 'color.reset', label: 'Default colors', shortcut: 'D', group: 'Colors', run: () => ui().resetColors() },
     { id: 'brush.bigger', label: 'Increase size', shortcut: ']', group: 'Tools', run: () => nudgeSize(1) },
     { id: 'brush.smaller', label: 'Decrease size', shortcut: '[', group: 'Tools', run: () => nudgeSize(-1) },
+
+    // Photo edit
+    { id: 'photo.open', label: 'Open a photo and find its segments…', shortcut: 'Ctrl+Shift+P', group: 'Photo edit', run: () => void openPhotoWithDialog() },
+    { id: 'photo.segment', label: 'Find segments in this picture', group: 'Photo edit', run: () => void analyzeDocument(), enabled: () => usePhoto.getState().status !== 'working' },
+    { id: 'photo.download-all', label: 'Download all segments…', group: 'Photo edit', run: () => void downloadAllSegments(), enabled: () => usePhoto.getState().segments.length > 0 },
+    { id: 'photo.clear', label: 'Clear segments', group: 'Photo edit', run: () => clearSegments(), enabled: () => usePhoto.getState().status !== 'idle' },
 
     // AI & help
     { id: 'ai.connect', label: 'Connect an AI…', group: 'AI', run: () => ui().openDialog('connect-ai') },

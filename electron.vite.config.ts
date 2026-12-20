@@ -7,7 +7,10 @@ export default defineConfig({
     build: {
       externalizeDeps: true,
       rollupOptions: {
-        input: { index: resolve(__dirname, 'src/main/index.ts') }
+        input: {
+          index: resolve(__dirname, 'src/main/index.ts'),
+          'segment-worker': resolve(__dirname, 'src/main/segment/worker.ts')
+        }
       }
     },
     resolve: {

@@ -15,7 +15,8 @@ export function setView3d(on: boolean): void {
 }
 
 export function resetView(): void {
-  activeScene()?.setView({ yaw: 0, pitch: 0 })
+  activeScene()?.resetView()
+  editor.invalidateOverlay()
 }
 
 function ShapePicker(): ReactNode {

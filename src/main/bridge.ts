@@ -12,7 +12,8 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { BridgeRequest, BridgeResponse, BridgeStatus } from '../shared/ipc'
-import { BRIDGE_PORTS, type BridgeDiscovery } from '../shared/bridge'
+import { BRIDGE_PORTS, type BridgeDiscovery, type BridgeWelcome } from '../shared/bridge'
+import { METHODS } from '../shared/protocol'
 
 interface Client {
   ws: WebSocket
@@ -129,7 +130,8 @@ export async function startBridge(windowGetter: () => BrowserWindow | null): Pro
       if (msg.type === 'hello') {
         client.name = String(msg.client ?? 'AI client').slice(0, 60)
         broadcastStatus()
-        reply(ws, { type: 'welcome', app: 'sxpaint', version: app.getVersion() })
+        const welcome: BridgeWelcome = { type: 'welcome', app: 'sxpaint', version: app.getVersion(), methods: [...METHODS] }
+        reply(ws, welcome)
         return
       }
       if (msg.id === undefined || typeof msg.method !== 'string') return

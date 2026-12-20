@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
-import type { BridgeRequest, BridgeResponse, BridgeStatus, SxPaintApi } from '../shared/ipc'
+import type { BridgeRequest, BridgeResponse, BridgeStatus, SegmentProgress, SxPaintApi } from '../shared/ipc'
 
 function listen<T>(channel: string, cb: (payload: T) => void): () => void {
   const handler = (_e: IpcRendererEvent, payload: T): void => cb(payload)
@@ -13,6 +13,11 @@ const api: SxPaintApi = {
   readFile: (path) => ipcRenderer.invoke('file:read', path),
   saveDialog: (defaultName, filters) => ipcRenderer.invoke('file:save-dialog', defaultName, filters),
   writeFile: (path, data) => ipcRenderer.invoke('file:write', path, data),
+  openWithSystem: (path) => ipcRenderer.invoke('file:open-with-system', path),
+  pickFolder: (title) => ipcRenderer.invoke('file:pick-folder', title),
+  segmentImage: (image) => ipcRenderer.invoke('segment:run', image),
+  cancelSegment: () => ipcRenderer.send('segment:cancel'),
+  onSegmentProgress: (cb) => listen<SegmentProgress>('segment:progress', cb),
   clipboardWriteImage: (png) => ipcRenderer.invoke('clipboard:write-image', png),
   clipboardReadImage: () => ipcRenderer.invoke('clipboard:read-image'),
   setTitleBarColors: (colors) => ipcRenderer.send('window:titlebar-colors', colors),
@@ -29,7 +34,9 @@ const api: SxPaintApi = {
   onBridgeStatus: (cb) => listen<BridgeStatus>('bridge:status', cb),
   sendBridgeResponse: (res: BridgeResponse) => ipcRenderer.send('bridge:response', res),
   bridgeReady: () => ipcRenderer.send('bridge:ready'),
-  getBridgeStatus: (): Promise<BridgeStatus> => ipcRenderer.invoke('bridge:status')
+  getBridgeStatus: (): Promise<BridgeStatus> => ipcRenderer.invoke('bridge:status'),
+  fetchGoogleFont: (family, weights, italic) => ipcRenderer.invoke('font:google', family, weights, italic),
+  fetchGoogleFontOutline: (family, weight, italic) => ipcRenderer.invoke('font:google-outline', family, weight, italic)
 }
 
 contextBridge.exposeInMainWorld('sxpaint', api)

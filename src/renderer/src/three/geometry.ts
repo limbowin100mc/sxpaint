@@ -2,14 +2,14 @@
 // centred on the origin, so an object's size is simply its mesh scale.
 
 import {
-  BufferGeometry, CapsuleGeometry, CircleGeometry, ConeGeometry, CylinderGeometry,
-  ExtrudeGeometry, IcosahedronGeometry, Path, Shape, SphereGeometry, TorusGeometry, Vector2, Vector3
+  BufferAttribute, BufferGeometry, CapsuleGeometry, CatmullRomCurve3, CircleGeometry, ConeGeometry, CylinderGeometry,
+  ExtrudeGeometry, IcosahedronGeometry, Path, PlaneGeometry, Shape, SphereGeometry, TorusGeometry, TubeGeometry, Vector2, Vector3
 } from 'three'
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js'
 import { mergeGeometries, toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import type { DoodleEdge, PrimitiveShape, Vec2 } from './types'
 
-function normalize(geo: BufferGeometry): BufferGeometry {
+export function normalize(geo: BufferGeometry): BufferGeometry {
   geo.computeBoundingBox()
   const b = geo.boundingBox!
   const size = b.getSize(new Vector3())
@@ -29,7 +29,7 @@ function faceted(geo: BufferGeometry): BufferGeometry {
   return flat
 }
 
-function buildPrimitive(shape: PrimitiveShape): BufferGeometry {
+export function buildPrimitive(shape: PrimitiveShape): BufferGeometry {
   switch (shape) {
     case 'cube':
       return new RoundedBoxGeometry(1, 1, 1, 4, 0.035)
@@ -70,7 +70,67 @@ function buildPrimitive(shape: PrimitiveShape): BufferGeometry {
     case 'gem':
       // Detail 0 polyhedra are already non-indexed with flat face normals.
       return new IcosahedronGeometry(0.5, 0)
+    case 'plane':
+      // An open surface: give it thickness with a solidify modifier before using it in a boolean.
+      return new PlaneGeometry(1, 1, 1, 1)
+    case 'star':
+      return extruded(starOutline(5, 0.5, 0.22), 0.25)
+    case 'gear': {
+      const hole = new Path()
+      hole.absarc(0, 0, 0.13, 0, Math.PI * 2, true)
+      return extruded(gearOutline(12, 0.5, 0.4), 0.25, [hole])
+    }
+    case 'spring': {
+      const turns = 4.5
+      const pts: Vector3[] = []
+      for (let i = 0; i <= 360; i++) {
+        const t = i / 360
+        pts.push(new Vector3(Math.cos(t * turns * Math.PI * 2) * 0.24, t - 0.5, Math.sin(t * turns * Math.PI * 2) * 0.24))
+      }
+      return new TubeGeometry(new CatmullRomCurve3(pts), 540, 0.055, 18, false)
+    }
   }
+}
+
+function starOutline(points: number, outer: number, inner: number): Shape {
+  const s = new Shape()
+  for (let i = 0; i < points * 2; i++) {
+    const r = i % 2 ? inner : outer
+    const a = Math.PI / 2 + (i * Math.PI) / points
+    if (i === 0) s.moveTo(Math.cos(a) * r, Math.sin(a) * r)
+    else s.lineTo(Math.cos(a) * r, Math.sin(a) * r)
+  }
+  s.closePath()
+  return s
+}
+
+function gearOutline(teeth: number, outer: number, root: number): Shape {
+  const s = new Shape()
+  const step = (Math.PI * 2) / teeth
+  for (let i = 0; i < teeth; i++) {
+    const a = i * step
+    // Root, flank up, tip, flank down: the tip is narrower than the gap's base, like a real tooth.
+    const pts: [number, number][] = [
+      [root, a], [root, a + step * 0.12], [outer, a + step * 0.28], [outer, a + step * 0.52], [root, a + step * 0.68]
+    ]
+    pts.forEach(([r, t], k) => {
+      const x = Math.cos(t) * r, y = Math.sin(t) * r
+      if (i === 0 && k === 0) s.moveTo(x, y)
+      else s.lineTo(x, y)
+    })
+  }
+  s.closePath()
+  return s
+}
+
+function extruded(shape: Shape, depth: number, holes: Path[] = []): BufferGeometry {
+  shape.holes.push(...holes)
+  const geo = new ExtrudeGeometry(shape, {
+    depth, bevelEnabled: true, bevelThickness: 0.02, bevelSize: 0.015, bevelSegments: 3, curveSegments: 32
+  })
+  const smooth = toCreasedNormals(geo, Math.PI / 5)
+  geo.dispose()
+  return smooth
 }
 
 const primitiveCache = new Map<PrimitiveShape, BufferGeometry>()
@@ -141,6 +201,16 @@ export function cleanOutline(raw: Vec2[]): Vec2[] {
   return chaikin(pts, 2)
 }
 
+/**
+ * Keeps an outline exactly as given, for shapes that must stay true (logos,
+ * lettering): only repeated points and a closing duplicate are dropped.
+ */
+export function exactOutline(raw: Vec2[]): Vec2[] {
+  const pts = raw.filter((p, i) => i === 0 || Math.hypot(p.x - raw[i - 1].x, p.y - raw[i - 1].y) > 0.01)
+  if (pts.length > 2 && Math.hypot(pts[0].x - pts[pts.length - 1].x, pts[0].y - pts[pts.length - 1].y) < 0.01) pts.pop()
+  return pts.slice(0, 4000)
+}
+
 export function outlineArea(points: Vec2[]): number {
   let a = 0
   for (let i = 0; i < points.length; i++) {
@@ -150,7 +220,7 @@ export function outlineArea(points: Vec2[]): number {
   return Math.abs(a) / 2
 }
 
-function doodleOptions(points: Vec2[], edge: DoodleEdge) {
+export function doodleOptions(points: Vec2[], edge: DoodleEdge) {
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity
   for (const p of points) {
     minX = Math.min(minX, p.x)
@@ -191,10 +261,21 @@ export function doodleSize(points: Vec2[], edge: DoodleEdge): { w: number; h: nu
  * Extrudes an outline (doc pixels, relative to its center, y down) into
  * normalised geometry.
  */
-export function doodleGeometry(points: Vec2[], edge: DoodleEdge): BufferGeometry {
+export function doodleGeometry(points: Vec2[], edge: DoodleEdge, holes: Vec2[][] = []): BufferGeometry {
   const shape = new Shape(points.map((p) => new Vector2(p.x, -p.y)))
+  for (const hole of holes) {
+    if (hole.length >= 3) shape.holes.push(new Path(hole.map((p) => new Vector2(p.x, -p.y))))
+  }
   const raw = new ExtrudeGeometry(shape, doodleOptions(points, edge).opts)
-  const geo = toCreasedNormals(raw, edge === 'soft' ? Math.PI / 2.4 : Math.PI / 4)
+  const geo = normalize(toCreasedNormals(raw, edge === 'soft' ? Math.PI / 2.4 : Math.PI / 4))
   raw.dispose()
-  return normalize(geo)
+  // Texture coordinates straight across the front, so a gradient lies flat on the shape.
+  const pos = geo.getAttribute('position')
+  const uv = new Float32Array(pos.count * 2)
+  for (let i = 0; i < pos.count; i++) {
+    uv[i * 2] = pos.getX(i) + 0.5
+    uv[i * 2 + 1] = pos.getY(i) + 0.5
+  }
+  geo.setAttribute('uv', new BufferAttribute(uv, 2))
+  return geo
 }

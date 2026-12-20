@@ -1,5 +1,7 @@
 import { ADJUST_MENU, EFFECTS_MENU } from '../engine/filters'
 import { THREE_MENU } from '../three'
+import { MOTION_MENU } from '../motion'
+import { FX_MENU } from '../fx'
 
 export type MenuEntry =
   | string // command id, or '-' for a separator
@@ -18,6 +20,8 @@ export const MENUS: MenuDef[] = [
       'file.new', 'file.open', { label: 'Open recent', recent: true }, '-',
       'file.save', 'file.save-as',
       { label: 'Export as', submenu: ['file.export-png', 'file.export-jpg', 'file.export-webp', 'file.export-bmp'] },
+      'motion.export',
+      'web.export-sidebar',
       '-', 'file.import', '-', 'file.quit'
     ]
   },
@@ -39,14 +43,19 @@ export const MENUS: MenuDef[] = [
   {
     label: 'Layers',
     items: [
-      'layer.new', '3d.new-layer', 'layer.duplicate', 'layer.delete', '-',
+      'layer.new', '3d.new-layer', 'fx.add-generator', 'layer.duplicate', 'layer.delete', '-',
       'layer.move-up', 'layer.move-down', '-', 'layer.merge-down', 'layer.flatten', '-',
-      'layer.toggle-visible', 'layer.toggle-lock'
+      'fx.clip', 'layer.toggle-visible', 'layer.toggle-lock', '-', 'fx.bake-generator'
     ]
   },
+  {
+    label: 'Photo edit',
+    items: ['photo.open', 'photo.segment', '-', 'photo.download-all', 'photo.clear']
+  },
   { label: 'Adjust', items: ADJUST_MENU },
-  { label: 'Effects', items: EFFECTS_MENU },
+  { label: 'Effects', items: [...FX_MENU, '-', ...EFFECTS_MENU] },
   { label: '3D', items: THREE_MENU },
+  { label: 'Motion', items: MOTION_MENU },
   {
     label: 'View',
     items: [

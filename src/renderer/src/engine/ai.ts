@@ -7,7 +7,7 @@ import type { BridgeRequest, BridgeStatus } from '@shared/ipc'
 import type {
   BlendName, BrushKind, BrushStrokeSpec, CanvasImageResult, GradientSpec, PaintSpec, ShadowSpec, ShapeOp
 } from '@shared/protocol'
-import { BRUSH_KINDS, SHAPE_OP_TYPES } from '@shared/protocol'
+import { BRUSH_KINDS, PATTERNS_3D, SHAPE_OP_TYPES, SHAPES_3D, SURFACES_3D } from '@shared/protocol'
 import { editor } from './editor'
 import { parseColor, toCss, toHex, type RGBA } from './color'
 import { StrokeEngine, type StrokeStyle } from './brushes'
@@ -19,8 +19,26 @@ import {
   baseName, decodeImage, encodeProject, exportImageBytes, formatFromPath, openPath, saveToPath
 } from './io'
 import { FILTERS, applyFilter, removeBackground } from './filters'
-import { threeApi, type Object3DSpec } from '../three/api'
+import { threeApi, type LightSpec, type Object3DSpec } from '../three/api'
+import type { ModifierSpec } from '../three/modeling'
 import { ui, type ShapeKind } from '../state/store'
+import {
+  animateCamera, animateLayer, animateLayers, animationVocabulary, contactSheet, exportFrames, exportToPath, frameImage,
+  setTimeline, timelineInfo
+} from '../motion/api'
+import { MotionInputError } from '../motion/motion'
+import { pivotOf } from '../motion/render'
+import { exportSidebarToFolder } from '../web/api'
+import { WebExportError } from '../web/sidebar'
+import {
+  FxInputError, MATTE_MODES, addGeneratorLayer, bakeGenerator, coerceParams, lookEdit, makeGenerator, setClip, updateGenerator
+} from '../fx/api'
+import { FX_DEFS, FX_LOOKS, defaultFxParams, fxDef } from '../fx/defs'
+import { GEN_DEFS, PARTICLE_PRESETS, genDef } from '../fx/generators'
+import { embeddedFontCss, loadFontFile, loadGoogleFont, loadedFamilies } from './fonts'
+import { newId } from './geom'
+import { MAX_WAIT_S, cancelJob, findJob, jobInfo, latestJob, runningJob, startJob, waitForJob, type JobContext } from './jobs'
+import type { MatteMode } from './layer'
 
 // ── Connection status (read by the status bar and Connect dialog) ─────────
 
@@ -103,7 +121,30 @@ function layerInfo(l: Layer): Record<string, unknown> {
     opacity: +l.opacity.toFixed(3),
     blend: blendName(l.blend),
     locked: l.locked,
-    active: l === editor.activeLayer
+    active: l === editor.activeLayer,
+    ...(l.fx.length ? { effects: l.fx.map((f) => ({ id: f.id, type: f.type, ...(f.on ? {} : { on: false }) })) } : {}),
+    ...(l.clip ? { clip: true } : {}),
+    ...(l.matte ? { matte: { layer: editor.layerById(l.matte.layer)?.name ?? l.matte.layer, mode: l.matte.mode } } : {}),
+    ...(l.generator ? { generator: l.generator.type } : {})
+  }
+}
+
+/** A layer's effects with every setting, for the AI. */
+function fxInfo(l: Layer): Record<string, unknown> {
+  return {
+    ...layerInfo(l),
+    effects: l.fx.map((f) => ({ id: f.id, type: f.type, on: f.on, ...f.params })),
+    ...(l.generator ? { generator: { type: l.generator.type, ...l.generator.params } } : {})
+  }
+}
+
+/** Runs effect code, turning its input errors into AI-facing errors. */
+function viaFx<T>(fn: () => T): T {
+  try {
+    return fn()
+  } catch (err) {
+    if (err instanceof FxInputError || err instanceof MotionInputError) fail(err.message)
+    throw err
   }
 }
 
@@ -490,10 +531,11 @@ function strokePoints(spec: BrushStrokeSpec, i: number, smooth: boolean, taper: 
 
 // ── Text ──────────────────────────────────────────────────────────────────
 
-function fontString(family: string | undefined, size: number, bold?: boolean, italic?: boolean): string {
+function fontString(family: string | undefined, size: number, bold?: boolean, italic?: boolean, weight?: number): string {
   const fam = family?.trim() || 'Instrument Sans Variable'
   const quoted = /[,"']/.test(fam) ? fam : `"${fam}"`
-  return `${italic ? 'italic ' : ''}${bold ? '700' : '400'} ${size}px ${quoted}, system-ui, sans-serif`
+  const w = weight !== undefined ? Math.round(clamp(weight, 100, 900)) : bold ? 700 : 400
+  return `${italic ? 'italic ' : ''}${w} ${size}px ${quoted}, system-ui, sans-serif`
 }
 
 function wrapLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: number | undefined): string[] {
@@ -516,6 +558,82 @@ function wrapLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: number
   return out
 }
 
+/**
+ * draw_text with `split`: every letter, word or line on its own layer, laid
+ * out exactly as the whole text would be, so they can be animated one after
+ * another (kinetic typography). One undo step.
+ */
+function splitText(
+  p: Params, text: string, font: string, size: number, x: number, y: number, align: CanvasTextAlign, lineH: number, spacing: number
+): Record<string, unknown> {
+  const mode = p.split as 'letters' | 'words' | 'lines'
+  const m = ctx2d(createCanvas(1, 1))
+  m.font = font
+  if (spacing) m.letterSpacing = `${spacing}px`
+  const lines = wrapLines(m, text, p.max_width === undefined ? undefined : num(p.max_width, 'max_width'))
+  const pieces: { text: string; x: number; y: number }[] = []
+  lines.forEach((line, i) => {
+    const lw = m.measureText(line).width
+    const left = align === 'center' ? x - lw / 2 : align === 'right' || align === 'end' ? x - lw : x
+    const top = y + i * lineH
+    if (mode === 'lines') {
+      if (line.trim()) pieces.push({ text: line, x: left, y: top })
+      return
+    }
+    if (mode === 'words') {
+      for (const w of line.matchAll(/\S+/g)) pieces.push({ text: w[0], x: left + m.measureText(line.slice(0, w.index)).width, y: top })
+      return
+    }
+    let prefix = ''
+    for (const ch of Array.from(line)) {
+      if (ch.trim()) pieces.push({ text: ch, x: left + m.measureText(prefix).width, y: top })
+      prefix += ch
+    }
+  })
+  if (!pieces.length) fail('The text has nothing to split.')
+  if (pieces.length > 300) fail(`That makes ${pieces.length} layers; split by words or lines instead (at most 300).`)
+  const width = Math.max(...lines.map((l) => m.measureText(l).width))
+  const left = align === 'center' ? x - width / 2 : align === 'right' || align === 'end' ? x - width : x
+  const box = { x: left, y, w: width, h: lines.length * lineH }
+  const base = (typeof p.name === 'string' && p.name.trim() ? p.name.trim() : text.replace(/\s+/g, ' ').slice(0, 24)) || 'Text'
+  const created: Layer[] = []
+  editor.structural(`AI: Split text into ${mode}`, () => {
+    let idx = editor.layers.indexOf(editor.activeLayer)
+    for (const pc of pieces) {
+      const l = new Layer(editor.width, editor.height, `${base} · ${pc.text}`.slice(0, 60))
+      const ctx = l.ctx
+      ctx.save()
+      ctx.font = font
+      if (spacing) ctx.letterSpacing = `${spacing}px`
+      ctx.textAlign = 'left'
+      ctx.textBaseline = 'top'
+      ctx.globalAlpha = clamp(num(p.opacity, 'opacity', 1), 0, 1)
+      applyShadow(ctx, p.shadow as ShadowSpec | undefined)
+      ctx.fillStyle = p.color === undefined ? primaryCss() : makePaint(ctx, p.color as PaintSpec, box, 'color')
+      if (p.stroke !== undefined) {
+        ctx.lineWidth = num(p.stroke_width, 'stroke_width', Math.max(1, size / 16))
+        ctx.lineJoin = 'round'
+        ctx.strokeStyle = toCss(color(p.stroke, 'stroke'))
+        ctx.strokeText(pc.text, pc.x, pc.y)
+      }
+      ctx.fillText(pc.text, pc.x, pc.y)
+      ctx.restore()
+      l.touch()
+      editor.layers.splice(++idx, 0, l)
+      created.push(l)
+    }
+    editor.activeId = created[created.length - 1].id
+  })
+  point(box)
+  return {
+    split: mode,
+    count: created.length,
+    layers: created.map((l) => ({ id: l.id, name: l.name })),
+    bounds: round(box),
+    next: 'Animate them in sequence with animate_layer { layers: [ids…], stagger: 0.04, presets: [{ name: "rise" }] }.'
+  }
+}
+
 // ── Command handlers ──────────────────────────────────────────────────────
 
 const ANCHORS: Record<string, Point> = {
@@ -524,12 +642,53 @@ const ANCHORS: Record<string, Point> = {
   'bottom-left': { x: 0, y: 1 }, bottom: { x: 0.5, y: 1 }, 'bottom-right': { x: 1, y: 1 }
 }
 
-function canvasInfo(): Record<string, unknown> {
+type Listed3D = ReturnType<typeof threeApi.listObjects>[number]
+
+/**
+ * A 3D object as most answers need it: every setting, but the outline, holes,
+ * profile and path as point counts. A detailed logo outline is thousands of
+ * numbers, and echoing it back on every edit wastes the AI's context.
+ */
+function lean3d(o: Listed3D): Record<string, unknown> {
+  const { points, holes, profile, path, ...rest } = o
+  const out: Record<string, unknown> = { ...rest }
+  const geometry: Record<string, number> = {}
+  if (points) geometry.outline_points = points.length
+  if (holes?.length) geometry.holes = holes.length
+  if (profile) geometry.profile_points = profile.length
+  if (path) geometry.path_points = path.length
+  if (Object.keys(geometry).length) out.geometry = geometry
+  if (o.shape !== 'sweep' && o.width !== undefined && o.height !== undefined) {
+    // Before rotation; enough to place things next to each other.
+    const r = (v: number): number => Math.round(v * 10) / 10
+    out.box = { left: r(o.x - o.width / 2), top: r(o.y - o.height / 2), right: r(o.x + o.width / 2), bottom: r(o.y + o.height / 2) }
+  }
+  return out
+}
+
+/** Full detail when `geometry` is true, the lean form otherwise. */
+function shown3d(o: Listed3D, geometry: unknown): Record<string, unknown> {
+  return geometry === true ? { ...o } : lean3d(o)
+}
+
+function canvasInfo(geometry3d = false): Record<string, unknown> {
   let objects3d: unknown[] = []
   let presets: string[] = []
+  let finishes: string[] = []
+  let render3d: unknown = null
+  let groups3d: unknown[] = []
+  let lights3d: unknown[] = []
+  let view3d: unknown = null
+  let world3d: unknown = null
   try {
-    objects3d = threeApi.listObjects()
+    objects3d = threeApi.listObjects().map((o) => shown3d(o, geometry3d))
+    groups3d = threeApi.listGroups()
+    lights3d = threeApi.listLights()
+    view3d = threeApi.viewInfo()
+    world3d = threeApi.lightingInfo()
     presets = threeApi.presets
+    finishes = threeApi.finishes
+    render3d = threeApi.renderSettings()
   } catch {
     /* 3D module unavailable */
   }
@@ -559,12 +718,67 @@ function canvasInfo(): Record<string, unknown> {
     shape_types: SHAPE_OP_TYPES,
     filters,
     objects_3d: objects3d,
-    lighting_presets: presets
+    groups_3d: groups3d,
+    lights_3d: lights3d,
+    view_3d: view3d,
+    lighting_3d: world3d,
+    lighting_presets: presets,
+    finishes_3d: finishes,
+    shapes_3d: SHAPES_3D,
+    patterns_3d: PATTERNS_3D,
+    surfaces_3d: SURFACES_3D,
+    render_3d: render3d,
+    animation: { ...timelineInfo(), ...animationVocabulary() },
+    layer_effects: FX_DEFS.map((d) => ({
+      type: d.type,
+      group: d.group,
+      description: d.hint,
+      params: d.params.map((p) => ({
+        name: p.key,
+        kind: p.kind,
+        default: p.def,
+        ...(p.min !== undefined && p.kind === 'number' ? { min: p.min, max: p.max } : {}),
+        ...(p.options ? { options: p.options.map((o) => o.value) } : {})
+      }))
+    })),
+    effect_looks: FX_LOOKS.map((l) => ({ name: l.id, description: l.hint })),
+    generators: GEN_DEFS.map((d) => ({
+      type: d.type,
+      description: d.hint,
+      params: d.params.map((p) => ({ name: p.key, kind: p.kind, default: p.def, ...(p.options ? { options: p.options.map((o) => o.value) } : {}) }))
+    })),
+    particle_styles: Object.keys(PARTICLE_PRESETS),
+    loaded_fonts: loadedFamilies()
+  }
+}
+
+/**
+ * Runs long work as a job. The request waits up to wait_seconds (default and
+ * most MAX_WAIT_S; 0 with background: true) and answers with the result if the
+ * job finished, or with the job's id and progress if it is still running.
+ */
+async function asJob(method: string, p: Params, run: (job: JobContext) => Promise<unknown>): Promise<unknown> {
+  const wait = p.background === true ? 0 : clamp(num(p.wait_seconds, 'wait_seconds', MAX_WAIT_S), 0, MAX_WAIT_S)
+  const job = startJob(method, run)
+  await waitForJob(job, wait)
+  if (job.status === 'done') return job.result
+  if (job.status === 'failed') fail(job.error ?? `${method} failed.`)
+  if (job.status === 'cancelled') fail(`${method} was cancelled.`)
+  return jobInfo(job)
+}
+
+/** Runs motion code, turning its input errors into AI-facing errors. */
+async function viaMotion<T>(fn: () => T | Promise<T>): Promise<T> {
+  try {
+    return await fn()
+  } catch (err) {
+    if (err instanceof MotionInputError) fail(err.message)
+    throw err
   }
 }
 
 const handlers: Record<string, (p: Params) => unknown | Promise<unknown>> = {
-  get_canvas_info: () => canvasInfo(),
+  get_canvas_info: (p) => canvasInfo(p.geometry_3d === true),
 
   new_canvas: (p) => {
     const w = Math.round(clamp(num(p.width, 'width'), 1, 8192))
@@ -631,6 +845,13 @@ const handlers: Record<string, (p: Params) => unknown | Promise<unknown>> = {
     const h = ph ?? (pw ? (pw * ih) / iw : ih)
     root.setAttribute('width', String(w))
     root.setAttribute('height', String(h))
+    // An SVG drawn as an image can't see the app's fonts: embed the ones it uses.
+    const fontCss = await embeddedFontCss(markup)
+    if (fontCss) {
+      const style = doc.createElementNS(SVG_NS, 'style')
+      style.textContent = fontCss
+      root.insertBefore(style, root.firstChild)
+    }
     const url = URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(root)], { type: 'image/svg+xml' }))
     const img = new Image()
     try {
@@ -691,7 +912,7 @@ const handlers: Record<string, (p: Params) => unknown | Promise<unknown>> = {
     const text = String(p.text ?? '')
     if (!text) fail('text is required.')
     const size = clamp(num(p.size, 'size', 48), 1, 2000)
-    const font = fontString(p.font as string | undefined, size, !!p.bold, !!p.italic)
+    const font = fontString(p.font as string | undefined, size, !!p.bold, !!p.italic, p.weight === undefined ? undefined : num(p.weight, 'weight'))
     try {
       await document.fonts.load(font, text)
     } catch {
@@ -700,8 +921,11 @@ const handlers: Record<string, (p: Params) => unknown | Promise<unknown>> = {
     const x = num(p.x, 'x'), y = num(p.y, 'y')
     const align = (p.align as CanvasTextAlign | undefined) ?? 'left'
     const lineH = size * num(p.line_height, 'line_height', 1.2)
+    const spacing = num(p.letter_spacing, 'letter_spacing', 0)
+    if (p.split === 'letters' || p.split === 'words' || p.split === 'lines') return splitText(p, text, font, size, x, y, align, lineH, spacing)
     return draw('Text', p.layer, (ctx) => {
       ctx.font = font
+      if (spacing) ctx.letterSpacing = `${spacing}px`
       ctx.textAlign = align
       ctx.textBaseline = 'top'
       const lines = wrapLines(ctx, text, p.max_width === undefined ? undefined : num(p.max_width, 'max_width'))
@@ -809,6 +1033,7 @@ const handlers: Record<string, (p: Params) => unknown | Promise<unknown>> = {
     if (typeof p.locked === 'boolean') patch.locked = p.locked
     if (Object.keys(patch).length) editor.setLayerProps(layer.id, patch, 'AI: Layer properties')
     if (p.move_to !== undefined) editor.moveLayer(layer.id, Math.round(num(p.move_to, 'move_to')))
+    if (typeof p.clip === 'boolean' && p.clip !== layer.clip) viaFx(() => setClip(layer, p.clip as boolean))
     if (p.select) editor.setActiveLayer(layer.id)
     return layerInfo(layer)
   },
@@ -887,21 +1112,95 @@ const handlers: Record<string, (p: Params) => unknown | Promise<unknown>> = {
     return { width: editor.width, height: editor.height }
   },
 
-  add_3d_object: (p) => {
+  add_3d_object: async (p) => {
+    if (p.text !== undefined || p.svg !== undefined || p.image !== undefined) {
+      const x = num(p.x, 'x'), y = num(p.y, 'y')
+      const n = (k: string): number | undefined => (p[k] === undefined ? undefined : num(p[k], k))
+      const s = (k: string): string | undefined => (typeof p[k] === 'string' ? (p[k] as string) : undefined)
+      const channel = s('channel')
+      if (channel !== undefined && !['alpha', 'dark', 'light'].includes(channel)) fail('channel must be alpha, dark or light.')
+      const edge = s('edge')
+      const made = await threeApi.addArt({
+        x, y, z: n('z'), size: n('size'), depth: n('depth'), bevel: n('bevel'),
+        edge: edge === 'soft' ? 'soft' : edge === 'sharp' ? 'sharp' : undefined,
+        color: p.color === undefined ? undefined : toHex(color(p.color, 'color')),
+        finish: s('finish') as Object3DSpec['finish'], name: s('name'),
+        text: p.text === undefined ? undefined : String(p.text), font: s('font'), weight: n('weight'), italic: p.italic === true,
+        spacing: n('spacing'), line_height: n('line_height'),
+        svg: s('svg'), image: s('image'),
+        channel: channel as 'alpha' | 'dark' | 'light' | undefined, threshold: n('threshold'), tolerance: n('tolerance')
+      })
+      point({ x, y }, 'sculpting')
+      const group = made.kind === 'group' ? threeApi.listGroups().find((g) => g.id === made.id) : undefined
+      const obj = made.kind === 'object' ? threeApi.listObjects().find((o) => o.id === made.id) : undefined
+      return {
+        id: made.id,
+        kind: made.kind,
+        parts: made.parts,
+        ...(made.font ? { font: made.font } : {}),
+        ...(made.skipped.length ? { left_out: made.skipped } : {}),
+        ...(group ? { group } : {}),
+        ...(obj ? { object: shown3d(obj, p.geometry) } : {})
+      }
+    }
     const spec = spec3d(p, true) as Object3DSpec
     const { id } = threeApi.addObject(spec)
     point({ x: spec.x, y: spec.y }, 'sculpting')
-    return { id, ...spec }
+    const added = threeApi.listObjects().find((o) => o.id === id)
+    return added ? shown3d(added, p.geometry) : { id }
   },
 
   update_3d_object: (p) => {
     const id = String(p.id ?? '')
     if (!id) fail('id is required. get_canvas_info lists 3D objects.')
+    if (threeApi.listGroups().some((g) => g.id === id)) {
+      const n = (k: string): number | undefined => (p[k] === undefined ? undefined : num(p[k], k))
+      return threeApi.updateGroup(id, {
+        x: n('x'), y: n('y'), z: n('z'), scale: n('scale'),
+        rotation: p.rotation as { x?: number; y?: number; z?: number } | undefined,
+        visible: typeof p.visible === 'boolean' ? p.visible : undefined,
+        locked: typeof p.locked === 'boolean' ? p.locked : undefined,
+        name: typeof p.name === 'string' ? p.name : undefined,
+        parent: p.parent === null ? null : typeof p.parent === 'string' ? p.parent : undefined
+      })
+    }
+    if (threeApi.listLights().some((l) => l.id === id)) fail(`"${id}" is a light: change it with update_3d_light.`)
     const patch = spec3d(p, false)
     threeApi.updateObject(id, patch)
-    const obj = threeApi.listObjects().find((o: { id: string }) => o.id === id)
+    const obj = threeApi.listObjects().find((o) => o.id === id)
     if (obj) point({ x: obj.x, y: obj.y }, 'sculpting')
-    return obj ?? { id }
+    return obj ? shown3d(obj, p.geometry) : { id }
+  },
+
+  add_curve: (p) => {
+    if (!Array.isArray(p.points)) fail('points is required: the curve\'s points, each {x, y} with optional z and in/out handles.')
+    const spec = spec3d(p, false)
+    const as = p.as === 'path' ? 'path' : 'shape'
+    const { id } = threeApi.addCurve({ ...spec, as, points: p.points as unknown[], closed: p.closed === true } as Parameters<typeof threeApi.addCurve>[0])
+    const obj = threeApi.listObjects().find((o) => o.id === id)
+    if (obj) point({ x: obj.x, y: obj.y }, 'sculpting')
+    return obj ? shown3d(obj, p.geometry) : { id }
+  },
+
+  add_modifier: async (p) => {
+    const id = String(p.id ?? '')
+    if (!id) fail('id is required: the object the modifier goes on.')
+    if (p.kind === undefined && p.recipe === undefined) fail('Give kind (a modifier) or recipe (coin-edge, engrave, emboss).')
+    return threeApi.addModifier(id, modifierSpec(p))
+  },
+
+  update_modifier: (p) => {
+    const id = String(p.id ?? '')
+    const mod = String(p.modifier ?? '')
+    if (!id || !mod) fail('id (the object) and modifier (the step\'s id) are required.')
+    return threeApi.updateModifier(id, mod, modifierSpec(p))
+  },
+
+  remove_modifier: (p) => {
+    const id = String(p.id ?? '')
+    const mod = String(p.modifier ?? '')
+    if (!id || !mod) fail('id (the object) and modifier (the step\'s id) are required.')
+    return threeApi.removeModifier(id, mod)
   },
 
   remove_3d_object: (p) => {
@@ -911,14 +1210,77 @@ const handlers: Record<string, (p: Params) => unknown | Promise<unknown>> = {
     return { removed: id }
   },
 
-  set_3d_lighting: (p) => {
-    const preset = String(p.preset ?? '')
-    if (!threeApi.presets.includes(preset)) fail(`Unknown lighting preset "${preset}". Available: ${threeApi.presets.join(', ')}.`)
-    threeApi.setLighting(preset, {
-      direction: p.direction === undefined ? undefined : num(p.direction, 'direction'),
-      intensity: p.intensity === undefined ? undefined : num(p.intensity, 'intensity')
+  group_3d_objects: (p) => {
+    if (!Array.isArray(p.ids) || !p.ids.length) fail('ids must list the objects and groups to group.')
+    return threeApi.groupObjects((p.ids as unknown[]).map(String), typeof p.name === 'string' ? p.name : undefined)
+  },
+
+  ungroup_3d: (p) => {
+    const id = String(p.id ?? '')
+    if (!id) fail('id is required: the group to dissolve.')
+    return threeApi.ungroup(id)
+  },
+
+  add_3d_light: (p) => {
+    const light = threeApi.addLight(lightSpec(p))
+    point({ x: Number(light.x), y: Number(light.y) }, 'placing a light')
+    return light
+  },
+
+  update_3d_light: (p) => {
+    const id = String(p.id ?? '')
+    if (!id) fail('id is required. get_canvas_info lists lights_3d.')
+    return threeApi.updateLight(id, lightSpec(p))
+  },
+
+  set_3d_view: (p) => {
+    const n = (k: string): number | undefined => (p[k] === undefined ? undefined : num(p[k], k))
+    return threeApi.setView({
+      yaw: n('yaw'), pitch: n('pitch'), zoom: n('zoom'), pan_x: n('pan_x'), pan_y: n('pan_y'), lens: n('lens'), roll: n('roll'),
+      reset: p.reset === true
     })
-    return { preset }
+  },
+
+  set_3d_lighting: async (p) => {
+    const preset = p.preset === undefined || p.preset === null || p.preset === '' ? undefined : String(p.preset)
+    if (preset !== undefined && !threeApi.presets.some((n) => n.toLowerCase() === preset.toLowerCase())) {
+      fail(`Unknown lighting preset "${preset}". Available: ${threeApi.presets.join(', ')}.`)
+    }
+    if (p.hdri !== undefined) {
+      const h = p.hdri as Record<string, unknown> | null
+      await threeApi.setHdri(
+        h === null
+          ? null
+          : {
+              path: String(h.path ?? ''),
+              rotation: h.rotation === undefined ? undefined : num(h.rotation, 'hdri.rotation'),
+              intensity: h.intensity === undefined ? undefined : num(h.intensity, 'hdri.intensity'),
+              background: typeof h.background === 'boolean' ? h.background : undefined
+            }
+      )
+    }
+    const opts = {
+      direction: p.direction === undefined ? undefined : num(p.direction, 'direction'),
+      intensity: p.intensity === undefined ? undefined : num(p.intensity, 'intensity'),
+      shadows: typeof p.shadows === 'boolean' ? p.shadows : undefined
+    }
+    if (preset !== undefined || Object.values(opts).some((v) => v !== undefined)) threeApi.setLighting(preset, opts)
+    return threeApi.lightingInfo()
+  },
+
+  set_3d_render: (p) => {
+    const n = (key: string): number | undefined => (p[key] === undefined ? undefined : num(p[key], key))
+    return threeApi.setRender({
+      quality: p.quality === undefined ? undefined : (String(p.quality) as 'standard' | 'high'),
+      samples: n('samples'),
+      contact: n('contact'),
+      softness: n('softness'),
+      shadow: n('shadow'),
+      bloom: n('bloom'),
+      bloom_radius: n('bloom_radius'),
+      view: p.view === undefined ? undefined : (String(p.view) as 'neutral' | 'agx' | 'standard'),
+      exposure: n('exposure')
+    })
   },
 
   undo: (p) => stepHistory('undo', p),
@@ -930,9 +1292,241 @@ const handlers: Record<string, (p: Params) => unknown | Promise<unknown>> = {
     return { primary: toHex(ui().primary, true), secondary: toHex(ui().secondary, true) }
   },
 
-  get_canvas_image: (p): CanvasImageResult => {
-    const src = p.layer !== undefined ? resolveLayer(p.layer).canvas : editor.flattened()
+  animate_layer: (p) =>
+    viaMotion(() => {
+      if (Array.isArray(p.layers) && p.layers.length) {
+        const layers = (p.layers as unknown[]).map((r) => resolveLayer(r))
+        if (new Set(layers).size !== layers.length) fail('layers lists the same layer twice.')
+        point(pivotOf(layers[0]), 'animating')
+        return animateLayers(layers, p)
+      }
+      let layer: Layer | undefined
+      if (p.layer === undefined || p.layer === null || p.layer === '') {
+        // Keyframes for a 3D object find the object's own layer.
+        const keys = Array.isArray(p.keyframes) ? (p.keyframes as { object?: unknown }[]) : []
+        const ref = keys.find((k) => k?.object)?.object ?? (p.path as { object?: unknown } | undefined)?.object
+        if (ref) {
+          const o = threeApi.listObjects().find((x) => x.id === String(ref)) ?? threeApi.listGroups().find((x) => x.id === String(ref))
+          if (!o) fail(`There is no 3D object or group "${String(ref)}". get_canvas_info lists objects_3d and groups_3d.`)
+          layer = editor.layerById(String(o!.layerId))
+        }
+      }
+      layer ??= resolveLayer(p.layer)
+      point(pivotOf(layer), 'animating')
+      return animateLayer(layer, p)
+    }),
+
+  animate_camera: (p) =>
+    viaMotion(() => {
+      point({ x: editor.width / 2, y: editor.height / 2 }, 'moving the camera')
+      return animateCamera(p)
+    }),
+
+  set_layer_effects: (p) =>
+    viaFx(() => {
+      const layer = resolveLayer(p.layer)
+      const list = (v: unknown, field: string): Record<string, unknown>[] => {
+        if (v === undefined) return []
+        if (!Array.isArray(v)) fail(`${field} must be an array.`)
+        return v as Record<string, unknown>[]
+      }
+      const adds = list(p.add, 'add')
+      const updates = list(p.update, 'update')
+      const removes = (p.remove === undefined ? [] : Array.isArray(p.remove) ? p.remove : [p.remove]).map(String)
+      const ignored: string[] = []
+      // Validate everything first.
+      const made = adds.map((a, i) => {
+        const type = String(a.type ?? '')
+        const def = fxDef(type)
+        if (!def) fail(`add[${i}].type "${type}" is unknown. Use one of: ${FX_DEFS.map((d) => d.type).join(', ')}.`)
+        const { params, unknown } = coerceParams(def!.params, a, `add[${i}]`)
+        ignored.push(...unknown.map((k) => `add[${i}].${k}`))
+        return { id: newId('lfx'), type, on: a.on !== false, params: { ...defaultFxParams(type), ...params } }
+      })
+      const changes = updates.map((u, i) => {
+        const ref = String(u.id ?? u.type ?? '')
+        const f = layer.fx.find((x) => x.id === ref) ?? layer.fx.find((x) => x.type === ref)
+        if (!f) fail(`update[${i}]: layer "${layer.name}" has no effect "${ref}". Its effects: ${layer.fx.map((x) => `${x.id} (${x.type})`).join(', ') || 'none'}.`)
+        const { params, unknown } = coerceParams(fxDef(f!.type)!.params, u, `update[${i}]`)
+        ignored.push(...unknown.map((k) => `update[${i}].${k}`))
+        return { f: f!, params, on: typeof u.on === 'boolean' ? u.on : undefined }
+      })
+      for (const r of removes) {
+        if (!layer.fx.some((x) => x.id === r || x.type === r)) fail(`remove: layer "${layer.name}" has no effect "${r}".`)
+      }
+      const look = p.look === undefined ? null : FX_LOOKS.find((l) => l.id === p.look)
+      if (p.look !== undefined && !look) fail(`look "${String(p.look)}" is unknown. Use one of: ${FX_LOOKS.map((l) => l.id).join(', ')}.`)
+      let matte: { layer: Layer; mode: MatteMode } | null | undefined
+      if (p.matte === null) matte = null
+      else if (p.matte !== undefined) {
+        const mt = p.matte as { layer?: unknown; mode?: unknown }
+        const mode = (mt.mode ?? 'alpha') as MatteMode
+        if (!MATTE_MODES.includes(mode)) fail(`matte.mode must be one of: ${MATTE_MODES.join(', ')}.`)
+        const ml = resolveLayer(mt.layer)
+        if (ml === layer) fail('A layer can\'t be its own matte.')
+        matte = { layer: ml, mode }
+      }
+      const nothing = !made.length && !changes.length && !removes.length && !look && p.clear !== true && typeof p.clip !== 'boolean' && matte === undefined
+      if (nothing) fail('Nothing to do: give add, update, remove, look, clear, clip or matte.')
+      point(pivotOf(layer), 'styling')
+      lookEdit(layer, `AI: Effects on ${layer.name}`, () => {
+        if (p.clear === true) {
+          for (const f of layer.fx) for (const k of Object.keys(layer.motion?.tracks ?? {})) if (k.startsWith(`fx:${f.id}:`)) delete layer.motion!.tracks[k]
+          layer.fx = []
+        }
+        for (const r of removes) {
+          const f = layer.fx.find((x) => x.id === r) ?? layer.fx.find((x) => x.type === r)
+          if (!f) continue
+          for (const k of Object.keys(layer.motion?.tracks ?? {})) if (k.startsWith(`fx:${f.id}:`)) delete layer.motion!.tracks[k]
+          layer.fx = layer.fx.filter((x) => x !== f)
+        }
+        for (const c of changes) {
+          Object.assign(c.f.params, c.params)
+          if (c.on !== undefined) c.f.on = c.on
+        }
+        if (look) {
+          for (const e of look.effects) layer.fx.push({ id: newId('lfx'), type: e.type, on: true, params: { ...defaultFxParams(e.type), ...(e.params ?? {}) } })
+        }
+        layer.fx.push(...made)
+        if (typeof p.clip === 'boolean') layer.clip = p.clip
+        if (matte === null) layer.matte = null
+        else if (matte) layer.matte = { layer: matte.layer.id, mode: matte.mode }
+      })
+      return { ...fxInfo(layer), ...(ignored.length ? { ignored_params: ignored } : {}) }
+    }),
+
+  add_generator_layer: (p) =>
+    viaFx(() => {
+      const type = String(p.type ?? '')
+      const given = { ...p }
+      delete given.type
+      delete given.name
+      const { unknown } = makeGenerator(type, given)
+      const layer = addGeneratorLayer(type, given, typeof p.name === 'string' ? p.name : undefined)
+      point({ x: editor.width / 2, y: editor.height / 2 }, 'generating')
+      return { ...fxInfo(layer), ...(unknown.length ? { ignored_params: unknown } : {}), note: 'It animates on the timeline: set_timeline { play: true } shows it moving.' }
+    }),
+
+  update_generator: (p) =>
+    viaFx(() => {
+      const layer = resolveLayer(p.layer)
+      if (!layer.generator) fail(`Layer "${layer.name}" is not a generator layer. Generator layers: ${editor.layers.filter((l) => l.generator).map((l) => `"${l.name}"`).join(', ') || 'none'}.`)
+      if (p.bake === true) {
+        bakeGenerator(layer)
+        return layerInfo(layer)
+      }
+      const given = { ...p }
+      delete given.layer
+      delete given.bake
+      const def = genDef(layer.generator!.type)!
+      const unknown = Object.keys(given).filter((k) => !def.params.some((d) => d.key === k))
+      updateGenerator(layer, given)
+      return { ...fxInfo(layer), ...(unknown.length ? { ignored_params: unknown } : {}) }
+    }),
+
+  load_font: async (p) => {
+    try {
+      if (typeof p.path === 'string' && p.path) {
+        const r = await loadFontFile(p.path, typeof p.family === 'string' ? p.family : undefined)
+        return { ...r, use: `font: "${r.family}" in draw_text, or font-family="${r.family}" in draw_svg.` }
+      }
+      const family = String(p.family ?? '').trim()
+      if (!family) fail('Give family (a Google Fonts name such as "Inter" or "Space Grotesk") or path (a font file).')
+      const weights = Array.isArray(p.weights) ? (p.weights as unknown[]).map(Number).filter(Number.isFinite) : [400, 500, 600, 700, 800]
+      const r = await loadGoogleFont(family, weights, p.italic === true)
+      return { ...r, weights, use: `font: "${r.family}" with weight in draw_text, or font-family="${r.family}" font-weight="700" in draw_svg.` }
+    } catch (err) {
+      if (err instanceof AiError) throw err
+      fail(`Couldn't load the font: ${(err as Error).message}`)
+    }
+  },
+
+  export_frames: (p) => {
+    const folder = String(p.folder ?? '')
+    if (!folder) fail('folder is required.')
+    const who = clientLabel
+    return asJob('export_frames', p, (job) =>
+      viaMotion(async () => {
+        point({ x: editor.width / 2, y: editor.height / 2 }, 'exporting')
+        const result = await exportFrames(folder, p, job)
+        ui().toast(`${who} exported frames to ${baseName(folder)}`, 'ai')
+        return result
+      })
+    )
+  },
+
+  duplicate_layer: (p) => {
+    const layer = resolveLayer(p.layer)
+    editor.duplicateLayer(layer.id)
+    const copy = editor.activeLayer
+    if (typeof p.name === 'string' && p.name.trim()) editor.setLayerProps(copy.id, { name: p.name.trim() }, 'AI: Rename layer')
+    return layerInfo(copy)
+  },
+
+  set_timeline: (p) => viaMotion(() => setTimeline(p)),
+
+  export_animation: (p) => {
+    const path = String(p.path ?? '')
+    const who = clientLabel
+    return asJob('export_animation', p, (job) =>
+      viaMotion(async () => {
+        point({ x: editor.width / 2, y: editor.height / 2 }, 'exporting')
+        const result = await exportToPath(path, p, job)
+        ui().toast(`${who} exported ${baseName(path)}`, 'ai')
+        return result
+      })
+    )
+  },
+
+  export_web_sidebar: (p) => {
+    const who = clientLabel
+    return asJob('export_web_sidebar', p, async (job) => {
+      try {
+        job.progress(0, 'rendering icons')
+        point({ x: editor.width / 2, y: editor.height / 2 }, 'exporting')
+        const result = await exportSidebarToFolder(p, resolveLayer)
+        ui().toast(`${who} exported a web sidebar to ${baseName(String(p.folder ?? ''))}`, 'ai')
+        return result
+      } catch (err) {
+        if (err instanceof WebExportError) fail(err.message)
+        throw err
+      }
+    })
+  },
+
+  get_job: async (p) => {
+    const job = p.id === undefined ? latestJob() : findJob(String(p.id))
+    if (!job) fail(p.id === undefined ? 'No job has run yet.' : `There is no job "${String(p.id)}". Jobs are kept until 20 newer ones have ended.`)
+    await waitForJob(job!, clamp(num(p.wait_seconds, 'wait_seconds', 0), 0, MAX_WAIT_S))
+    return jobInfo(job!)
+  },
+
+  cancel_job: async (p) => {
+    const job = p.id === undefined ? runningJob() : findJob(String(p.id))
+    if (!job) fail(p.id === undefined ? 'No job is running.' : `There is no job "${String(p.id)}".`)
+    cancelJob(job!)
+    await waitForJob(job!, 5)
+    return jobInfo(job!)
+  },
+
+  get_canvas_image: async (p): Promise<CanvasImageResult> => {
+    // Booleans and arrays need the modelling library; a picture taken before it loads would leave them out.
+    await threeApi.ready()
     const max = clamp(num(p.max_size, 'max_size', 1024), 64, 2048)
+    if (Array.isArray(p.times) && p.times.length) {
+      // Several frames in one picture, to judge motion at a glance.
+      const times = (p.times as unknown[]).slice(0, 24).map((t, i) => num(t, `times[${i}]`))
+      const f = contactSheet(times, max, (p.background as string | undefined) ?? 'checker')
+      return { mimeType: 'image/png', data: f.data, width: f.width, height: f.height, canvas_width: editor.width, canvas_height: editor.height, scale: f.scale }
+    }
+    if (p.time !== undefined) {
+      // A frame of the animation (all layers, posed at that moment).
+      const f = frameImage(num(p.time, 'time'), max, (p.background as string | undefined) ?? 'checker')
+      return { mimeType: 'image/png', data: f.data, width: f.width, height: f.height, canvas_width: editor.width, canvas_height: editor.height, scale: f.scale }
+    }
+    // A 3D layer may still be showing its quick preview; get the finished render.
+    threeApi.settle()
+    const src = p.layer !== undefined ? resolveLayer(p.layer).canvas : editor.flattened()
     const scale = Math.min(1, max / Math.max(src.width, src.height))
     const w = Math.max(1, Math.round(src.width * scale)), h = Math.max(1, Math.round(src.height * scale))
     const out = createCanvas(w, h)
@@ -1018,9 +1612,41 @@ function requirePaintableActive(): void {
   }
 }
 
+function lightSpec(p: Params): LightSpec {
+  const n = (k: string): number | undefined => (p[k] === undefined ? undefined : num(p[k], k))
+  const t = p.target as Record<string, unknown> | undefined
+  return {
+    kind: p.kind === undefined ? undefined : (String(p.kind) as LightSpec['kind']),
+    name: typeof p.name === 'string' ? p.name : undefined,
+    x: n('x'), y: n('y'), z: n('z'),
+    target: t && typeof t === 'object'
+      ? { x: t.x === undefined ? undefined : num(t.x, 'target.x'), y: t.y === undefined ? undefined : num(t.y, 'target.y'), z: t.z === undefined ? undefined : num(t.z, 'target.z') }
+      : undefined,
+    color: p.color === undefined ? undefined : toHex(color(p.color, 'color')),
+    power: n('power'), radius: n('radius'), width: n('width'), height: n('height'), angle: n('angle'), blend: n('blend'),
+    shadows: typeof p.shadows === 'boolean' ? p.shadows : undefined,
+    visible: typeof p.visible === 'boolean' ? p.visible : undefined
+  }
+}
+
+/** Modifier fields from the bridge, passed on as given; the 3D module checks them. */
+function modifierSpec(p: Params): ModifierSpec {
+  const keys = [
+    'kind', 'recipe', 'enabled', 'operation', 'object', 'hide_object', 'count', 'mode', 'offset', 'axis', 'angle', 'center', 'path', 'align',
+    'axes', 'thickness', 'levels', 'sharp', 'width', 'index', 'depth', 'height', 'fit'
+  ] as const
+  const out: Record<string, unknown> = {}
+  for (const k of keys) if (p[k] !== undefined) out[k] = p[k]
+  return out as ModifierSpec
+}
+
 function spec3d(p: Params, full: boolean): Partial<Object3DSpec> {
   const out: Partial<Object3DSpec> = {}
-  const keys = ['shape', 'x', 'y', 'z', 'size', 'width', 'height', 'depth', 'rotation', 'finish', 'points', 'edge'] as const
+  const keys = [
+    'shape', 'x', 'y', 'z', 'size', 'width', 'height', 'depth', 'rotation', 'finish', 'points', 'holes', 'exact', 'edge', 'gradient',
+    'round', 'bevel', 'profile', 'path', 'smooth', 'section', 'stroke', 'thickness', 'closed', 'taper', 'roll', 'twist',
+    'deform', 'glow', 'opacity', 'pattern', 'surface', 'visible', 'parent', 'locked', 'name', 'curve'
+  ] as const
   for (const k of keys) if (p[k] !== undefined) (out as Record<string, unknown>)[k] = p[k]
   if (p.color !== undefined) out.color = toHex(color(p.color, 'color'))
   if (full) {
@@ -1029,6 +1655,12 @@ function spec3d(p: Params, full: boolean): Partial<Object3DSpec> {
     num(p.y, 'y')
     if (out.shape === 'doodle' && (!Array.isArray(out.points) || out.points.length < 3)) {
       fail('A doodle needs at least 3 points outlining its shape.')
+    }
+    if (out.shape === 'lathe' && (!Array.isArray(out.profile) || out.profile.length < 2)) {
+      fail('A lathe needs profile: at least 2 points, x the radius and y the height above the base.')
+    }
+    if (out.shape === 'sweep' && (!Array.isArray(out.path) || out.path.length < 2)) {
+      fail('A sweep needs path: at least 2 points for its centre line.')
     }
   }
   return out
@@ -1066,6 +1698,33 @@ function clearTimers(): void {
   idleTimer = hideTimer = null
 }
 
+/** Methods answered at once, outside the queue, so they work while a long request waits on its job. */
+const OUT_OF_BAND = new Set(['get_job', 'cancel_job'])
+/** Methods that may run while a job owns the document. */
+const JOB_SAFE = new Set(['get_job', 'cancel_job', 'get_canvas_info'])
+
+async function answer(req: BridgeRequest): Promise<void> {
+  const api = window.sxpaint
+  if (!api) return
+  try {
+    const handler = handlers[req.method]
+    if (!handler) fail(`Unknown method "${req.method}".`)
+    const busy = runningJob()
+    if (busy && !JOB_SAFE.has(req.method)) {
+      fail(
+        `sxpaint is busy with ${busy.method} (${busy.id}, ${Math.round(busy.progress * 100)}% done). ` +
+          `Call get_job { id: "${busy.id}", wait_seconds: 60 } to wait for it, or cancel_job { id: "${busy.id}" } to stop it, then try again.`
+      )
+    }
+    const result = await editor.asAi(() => handler(req.params ?? {}))
+    api.sendBridgeResponse({ id: req.id, result: result ?? { ok: true } })
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    if (!(err instanceof AiError)) console.error(`[ai] ${req.method} failed`, err)
+    api.sendBridgeResponse({ id: req.id, error: message })
+  }
+}
+
 async function pump(): Promise<void> {
   const api = window.sxpaint
   if (running || !api) return
@@ -1075,16 +1734,7 @@ async function pump(): Promise<void> {
     while (queue.length) {
       const req = queue.shift()!
       clientLabel = (req.client || 'AI').slice(0, 40)
-      try {
-        const handler = handlers[req.method]
-        if (!handler) fail(`Unknown method "${req.method}".`)
-        const result = await editor.asAi(() => handler(req.params ?? {}))
-        api.sendBridgeResponse({ id: req.id, result: result ?? { ok: true } })
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err)
-        if (!(err instanceof AiError)) console.error(`[ai] ${req.method} failed`, err)
-        api.sendBridgeResponse({ id: req.id, error: message })
-      }
+      await answer(req)
     }
   } finally {
     running = false
@@ -1108,6 +1758,10 @@ export function installAiBridge(): () => void {
   const api = window.sxpaint
   if (!api) return () => {}
   const offReq = api.onBridgeRequest((req) => {
+    if (OUT_OF_BAND.has(req.method)) {
+      void answer(req)
+      return
+    }
     queue.push(req)
     void pump()
   })

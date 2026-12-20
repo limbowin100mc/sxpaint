@@ -1,0 +1,874 @@
+/* Motion: the animation timeline and its dock panel. See DESIGN.md, "Motion". */
+
+/* ── Timeline panel ────────────────────────────────────────────────────── */
+
+.motion {
+  --mo-left: 236px;
+  grid-area: timeline;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 150px;
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+}
+
+.motion__resize {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -4px;
+  height: 7px;
+  z-index: 6;
+  cursor: ns-resize;
+}
+
+.motion__bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 42px;
+  padding: 0 8px 0 10px;
+  border-bottom: 1px solid var(--line);
+  flex: none;
+  overflow-x: auto;
+  scrollbar-width: none;
+  white-space: nowrap;
+}
+
+.motion__bar > * {
+  flex: none;
+}
+
+.motion__bar .options__divider {
+  margin: 0 8px;
+}
+
+.motion__play {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 30px;
+  margin-right: 4px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: var(--ink);
+  color: var(--panel);
+}
+
+.motion__play:hover {
+  opacity: 0.88;
+}
+
+.motion__time {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin-left: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The timecode is the panel's one display moment. */
+.motion__now {
+  min-width: 3.2ch;
+  font-family: var(--font-display);
+  font-variation-settings: 'opsz' 48;
+  font-size: var(--fs-lg);
+  font-weight: 720;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+
+.motion__total {
+  color: var(--ink-2);
+}
+
+.motion__frame {
+  margin-left: 8px;
+  color: var(--ink-3);
+  font-size: var(--fs-xs);
+}
+
+.motion__field {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--ink-2);
+  margin-right: 6px;
+}
+
+.motion__input {
+  width: 62px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-sm);
+  background: var(--raised);
+  user-select: text;
+}
+
+.motion__input:focus {
+  outline: none;
+  border-color: var(--pigment-ring);
+}
+
+.motion__bar .select {
+  width: 82px;
+  margin-right: 2px;
+}
+
+.motion__autokey {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  padding: 0 10px 0 9px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-2);
+  font-weight: 560;
+}
+
+.motion__autokey:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.motion__rec {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1.5px currentColor;
+}
+
+/* Recording is the one place red belongs: it means "changes become keyframes". */
+.motion__autokey[aria-pressed='true'] {
+  border-color: color-mix(in srgb, var(--danger) 55%, transparent);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  color: var(--ink);
+}
+
+.motion__autokey[aria-pressed='true'] .motion__rec {
+  background: var(--danger);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 25%, transparent);
+}
+
+.motion__spacer {
+  flex: 1 1 auto !important;
+  min-width: 12px;
+}
+
+.motion__bar .btn {
+  height: 28px;
+  margin-right: 4px;
+}
+
+/* ── Tracks ────────────────────────────────────────────────────────────── */
+
+.motion__scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  outline: none;
+}
+
+.motion__scroll:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--pigment-ring);
+}
+
+.motion__grid {
+  position: relative;
+  display: grid;
+  grid-template-columns: var(--mo-left) minmax(0, 1fr);
+  grid-auto-rows: max-content;
+  align-content: start;
+  min-height: 100%;
+  background:
+    linear-gradient(var(--panel), var(--panel)) 0 0 / var(--mo-left) 100% no-repeat,
+    var(--panel-2);
+}
+
+.mo-corner,
+.mo-ruler {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  height: 26px;
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--line);
+}
+
+.mo-corner {
+  display: flex;
+  align-items: center;
+  padding: 0 12px;
+  color: var(--ink-3);
+  font-size: var(--fs-xs);
+  border-right: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.mo-ruler {
+  cursor: ew-resize;
+  overflow: hidden;
+}
+
+.mo-ruler canvas {
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: 26px;
+}
+
+/* Playhead: the paint you're holding marks "now". */
+.mo-head {
+  position: absolute;
+  bottom: 0;
+  width: 11px;
+  height: 14px;
+  margin-left: -5.5px;
+  background: var(--pigment-ring);
+  clip-path: polygon(0 0, 100% 0, 100% 62%, 50% 100%, 0 62%);
+  pointer-events: none;
+}
+
+.mo-playhead {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  z-index: 2;
+  background: var(--pigment-ring);
+  pointer-events: none;
+}
+
+.mo-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  min-width: 0;
+  padding: 0 6px 0 30px;
+  border-right: 1px solid var(--line);
+  box-shadow: inset 0 -1px 0 var(--line-soft);
+  background: var(--panel);
+}
+
+.mo-label[data-kind='layer'] {
+  height: 30px;
+  padding-left: 4px;
+}
+
+.mo-label[data-kind='layer'][data-active='true'] {
+  background: var(--raised);
+}
+
+.mo-label[data-hidden='true'] .mo-label__layer {
+  opacity: 0.5;
+}
+
+.mo-label[data-kind='effect'] svg {
+  color: var(--ink-3);
+  flex: none;
+}
+
+.mo-label[data-off='true'] .mo-label__name {
+  color: var(--ink-3);
+}
+
+.mo-fold {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--ink-3);
+}
+
+.mo-fold:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.mo-label__layer {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mo-label__name {
+  flex: 1;
+  min-width: 0;
+  color: var(--ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mo-label__meta {
+  margin-left: auto;
+  color: var(--ink-3);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+
+.mo-label__value {
+  color: var(--ink-3);
+  font-size: var(--fs-xs);
+}
+
+.mo-lane {
+  position: relative;
+  height: 26px;
+  box-shadow: inset 0 -1px 0 var(--line-soft);
+}
+
+.mo-lane[data-kind='layer'] {
+  height: 30px;
+  background: color-mix(in srgb, var(--panel) 45%, transparent);
+}
+
+.mo-lane[data-kind='layer'][data-active='true'] {
+  background: color-mix(in srgb, var(--raised) 55%, transparent);
+}
+
+/* Layer summary: the span its keyframes cover, and a dot per keyframe time. */
+.mo-span {
+  position: absolute;
+  top: 50%;
+  height: 6px;
+  margin-top: -3px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--ink) 16%, transparent);
+  pointer-events: none;
+}
+
+.mo-loopline {
+  position: absolute;
+  bottom: 5px;
+  height: 2px;
+  border-radius: 1px;
+  background: repeating-linear-gradient(90deg, var(--ink-3) 0 6px, transparent 6px 10px);
+  opacity: 0.6;
+  pointer-events: none;
+}
+
+.mo-dot {
+  position: absolute;
+  top: 50%;
+  width: 7px;
+  height: 7px;
+  margin: -3.5px 0 0 -3.5px;
+  transform: rotate(45deg);
+  background: var(--ink-3);
+  border-radius: 1px;
+  pointer-events: none;
+}
+
+/* Keyframes are diamonds, as in every motion tool. */
+.mo-key {
+  position: absolute;
+  top: 50%;
+  z-index: 1;
+  width: 11px;
+  height: 11px;
+  margin: -5.5px 0 0 -5.5px;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  transform: rotate(45deg);
+  background: var(--ink-2);
+  box-shadow: 0 0 0 1.5px var(--panel-2);
+  cursor: ew-resize;
+}
+
+.mo-key:hover {
+  background: var(--ink);
+}
+
+.mo-key[data-selected='true'] {
+  background: var(--pigment-ring);
+  box-shadow: 0 0 0 1.5px var(--panel-2), 0 0 0 3px var(--pigment-ring);
+}
+
+/* The line between two keyframes is the easing handle. */
+.mo-seg {
+  position: absolute;
+  top: 50%;
+  height: 16px;
+  margin-top: -8px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  display: grid;
+  place-items: center;
+}
+
+.mo-seg::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 2px;
+  margin-top: -1px;
+  background: var(--ink-3);
+  opacity: 0.55;
+}
+
+.mo-seg:hover::before {
+  opacity: 1;
+  background: var(--ink-2);
+}
+
+.mo-seg .ease-glyph {
+  position: relative;
+  padding: 0 2px;
+  background: var(--panel-2);
+  border-radius: var(--r-xs);
+  opacity: 0.75;
+}
+
+.mo-seg:hover .ease-glyph {
+  opacity: 1;
+}
+
+.ease-glyph path {
+  fill: none;
+  stroke: var(--ink-2);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* Loops run the whole timeline: a band with one wave per cycle. */
+.mo-band {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  display: flex;
+  align-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: color-mix(in srgb, var(--ink) 9%, transparent);
+  overflow: hidden;
+  text-align: left;
+}
+
+.mo-band:hover {
+  background: color-mix(in srgb, var(--ink) 14%, transparent);
+}
+
+.mo-band[data-on='false'] {
+  opacity: 0.4;
+}
+
+.mo-band__wave {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.mo-band__wave path {
+  fill: none;
+  stroke: var(--ink-3);
+  stroke-width: 1.25;
+  vector-effect: non-scaling-stroke;
+}
+
+.mo-band__text {
+  position: relative;
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: var(--r-xs);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+
+.mo-empty {
+  grid-column: 1 / -1;
+  max-width: 64ch;
+  margin: 18px auto;
+  padding: 0 24px;
+  color: var(--ink-3);
+  text-align: center;
+  line-height: 1.5;
+}
+
+/* ── Keyframe diamond buttons (timeline labels and Motion panel) ───────── */
+
+.mo-diamond {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+}
+
+.mo-diamond::before {
+  content: '';
+  width: 8px;
+  height: 8px;
+  border-radius: 1.5px;
+  transform: rotate(45deg);
+  box-shadow: inset 0 0 0 1.5px var(--ink-3);
+}
+
+.mo-diamond:hover {
+  background: var(--hover);
+}
+
+.mo-diamond:hover::before {
+  box-shadow: inset 0 0 0 1.5px var(--ink);
+}
+
+.mo-diamond[data-state='animated']::before {
+  box-shadow: inset 0 0 0 1.5px var(--ink-2);
+  background: radial-gradient(circle, var(--ink-2) 0 1.5px, transparent 2px);
+}
+
+.mo-diamond[data-state='key']::before {
+  background: var(--pigment-ring);
+  box-shadow: none;
+}
+
+/* ── Easing picker ─────────────────────────────────────────────────────── */
+
+.ease-picker {
+  display: grid;
+  grid-template-columns: auto 196px;
+  gap: 12px;
+}
+
+.ease-picker__lists {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 190px;
+}
+
+.ease-picker__heading {
+  padding: 2px 6px 4px;
+  color: var(--ink-3);
+  font-size: var(--fs-xs);
+}
+
+.ease-picker__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 28px;
+  padding: 0 8px 0 6px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  text-align: left;
+}
+
+.ease-picker__item:hover {
+  background: var(--hover);
+}
+
+.ease-picker__item[aria-pressed='true'] {
+  background: var(--press);
+}
+
+.ease-picker__item span {
+  flex: 1;
+}
+
+.ease-picker__check {
+  color: var(--ink-2);
+}
+
+.ease-picker__custom {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-left: 12px;
+  border-left: 1px solid var(--line-soft);
+}
+
+.ease-picker__name {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.curve-editor {
+  width: 184px;
+  height: 184px;
+  touch-action: none;
+}
+
+.curve-editor__box {
+  fill: var(--panel-2);
+  stroke: var(--line-soft);
+}
+
+.curve-editor__arm {
+  stroke: var(--ink-3);
+  stroke-width: 1;
+}
+
+.curve-editor__curve {
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 2;
+}
+
+.curve-editor__handle {
+  fill: var(--raised);
+  stroke: var(--pigment-ring);
+  stroke-width: 2;
+  cursor: grab;
+}
+
+.curve-editor__handle:active {
+  cursor: grabbing;
+}
+
+/* ── Motion panel (dock) ───────────────────────────────────────────────── */
+
+.mo-panel__layer {
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-3);
+  font-size: var(--fs-xs);
+}
+
+.mo-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mo-panel__actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.mo-add {
+  height: 30px;
+}
+
+.mo-props {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mo-props__heading {
+  margin: 2px 0 2px;
+  color: var(--ink-3);
+  font-size: var(--fs-xs);
+}
+
+.mo-prop {
+  display: grid;
+  grid-template-columns: 1fr 78px 24px;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+}
+
+.mo-prop__label {
+  color: var(--ink-2);
+  cursor: ew-resize;
+  white-space: nowrap;
+}
+
+.mo-prop[data-state='key'] .mo-prop__label,
+.mo-prop[data-state='animated'] .mo-prop__label {
+  color: var(--ink);
+}
+
+.mo-prop__input {
+  width: 100%;
+  height: 26px;
+  padding: 0 7px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-xs);
+  background: var(--raised);
+  text-align: right;
+  user-select: text;
+}
+
+.mo-prop__input:focus {
+  outline: none;
+  border-color: var(--pigment-ring);
+}
+
+.mo-fx {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 0 10px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.mo-fx:first-of-type {
+  border-top: 0;
+  padding-top: 2px;
+}
+
+.mo-fx__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mo-fx__head svg {
+  color: var(--ink-2);
+}
+
+.mo-fx__name {
+  flex: 1;
+  font-weight: 600;
+}
+
+.mo-fx[data-on='false'] .mo-fx__name {
+  color: var(--ink-3);
+}
+
+.mo-fx__params {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mo-fx__select {
+  display: grid;
+  grid-template-columns: 1fr 128px;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink-2);
+}
+
+.mo-panel__footer {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.mo-pop__lede {
+  margin: 0 0 8px;
+  color: var(--ink-2);
+  line-height: 1.45;
+}
+
+.mo-loops {
+  grid-template-columns: repeat(3, 1fr);
+}
+
+.mo-presets + .mo-presets {
+  margin-top: 8px;
+}
+
+.mo-presets__heading {
+  margin-bottom: 5px;
+  color: var(--ink-3);
+  font-size: var(--fs-xs);
+}
+
+.mo-presets__list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.mo-chip {
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--line-soft);
+  border-radius: 999px;
+  background: var(--panel-2);
+}
+
+.mo-chip:hover {
+  background: var(--hover);
+}
+
+/* ── Export dialog ─────────────────────────────────────────────────────── */
+
+.mo-dialog__note {
+  color: var(--ink-3);
+  font-size: var(--fs-xs);
+}
+
+.mo-dialog__warn {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  color: var(--ink-2);
+}
+
+.mo-progress {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--press);
+  overflow: hidden;
+}
+
+.mo-progress__fill {
+  height: 100%;
+  background: var(--pigment-ring);
+  transition: width 0.12s linear;
+}
+
+/* ── Collapsible groups in the Motion panel ────────────────────────────── */
+
+.mo-group__toggle {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: var(--fs-xs);
+  text-align: left;
+  cursor: pointer;
+}
+
+.mo-group__toggle:hover {
+  color: var(--ink);
+}
+
+.mo-props__sub {
+  margin: 6px 0 2px;
+  color: var(--ink-2);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+}

@@ -6,11 +6,15 @@ import { installAiBridge } from './engine/ai'
 import { registerFilterCommands } from './engine/filters'
 import { registerTools } from './engine/tools'
 import { registerThree } from './three'
+import { registerMotion, Timeline } from './motion'
+import { registerWeb } from './web'
+import { registerFx } from './fx'
 import { openDocument, registerAppCommands } from './app/commands'
 import { requestQuit } from './app/session'
 import { useKeyboard, useTheme, useWindowTitle } from './app/setup'
 import { useEditor } from './hooks/useEditor'
 import { ui, useUi, type DialogId, type ToolId } from './state/store'
+import { installPhotoWatcher, openPhotoPath } from './photo/segments'
 import { CommandPalette } from './ui/CommandPalette'
 import { DialogHost } from './ui/dialogs/DialogHost'
 import { Dock } from './ui/Dock'
@@ -29,6 +33,9 @@ function boot(): void {
   booted = true
   registerTools()
   registerThree()
+  registerMotion()
+  registerWeb()
+  registerFx()
   registerAppCommands()
   registerFilterCommands()
   editor.newDocument(1280, 800, WHITE)
@@ -39,6 +46,9 @@ function boot(): void {
   const tool = hash.get('tool'), dialog = hash.get('dialog'), theme = hash.get('theme')
   if (tool) editor.setTool(tool as ToolId)
   if (theme === 'light' || theme === 'dark') ui().set({ theme })
+  // Development aid: #photo=C:/path/to.png opens that file in Photo edit.
+  const photo = hash.get('photo')
+  if (photo) setTimeout(() => void openPhotoPath(photo), 300)
   if (dialog) ui().openDialog(dialog as DialogId, hash.get('props') ? JSON.parse(hash.get('props')!) : undefined)
 }
 
@@ -71,6 +81,7 @@ export function App(): ReactNode {
   useWindowTitle(editor.name, editor.dirty)
 
   useEffect(() => installAiBridge(), [])
+  useEffect(() => installPhotoWatcher(), [])
 
   useEffect(() => {
     const offs = [
@@ -88,6 +99,7 @@ export function App(): ReactNode {
       <ToolRail />
       <Stage />
       <Dock />
+      <Timeline />
       {showStatus && <StatusBar />}
       <DialogHost />
       <CommandPalette />

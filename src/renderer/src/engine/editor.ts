@@ -5,16 +5,35 @@
 import { StrokeEngine } from './brushes'
 import { toCss, type RGBA } from './color'
 import {
-  clamp, cloneCanvas, createCanvas, ctx2d, intersectRect, pixelRect, unionRect,
+  clamp, cloneCanvas, createCanvas, ctx2d, intersectRect, newId, pixelRect, unionRect,
   type Point, type Rect
 } from './geom'
 import { History, pixelPatch, type HistoryEntry, type HistorySource } from './history'
-import { Layer, type BlendMode, type LayerKind, type LayerScene, type SceneTransform } from './layer'
+import {
+  Layer, cloneFx, cloneGenerator, type BlendMode, type LayerKind, type LayerScene, type SceneTransform
+} from './layer'
 import { Selection, type SelectionOp } from './selection'
 import { boxBounds, boxFromRect, type Box } from './transform'
 import { ui, type ToolId } from '../state/store'
+import { cloneMotion, defaultDocMotion, type DocMotion, type Pose } from '../motion/model'
+import { poseMatrix, poseOf } from '../motion/render'
+import { composeLayers, hasLook, renderLayerAlone } from '../fx/compose'
 
-export type Topic = 'doc' | 'layers' | 'selection' | 'history' | 'view' | 'cursor' | 'tool' | 'ai' | 'floating'
+export type Topic = 'doc' | 'layers' | 'selection' | 'history' | 'view' | 'cursor' | 'tool' | 'ai' | 'floating' | 'motion'
+
+/**
+ * Something that takes over a canvas drag before the tool sees it (Motion's
+ * on-canvas move handle). `down` returns false to let the tool have it.
+ */
+export interface StageInterceptor {
+  down(p: ToolPointer): boolean
+  move(p: ToolPointer): void
+  up(p: ToolPointer): void
+  /** Cursor while hovering, or null to defer to the tool. */
+  cursor(p: ToolPointer): string | null
+  /** Draws on the overlay; the context is in stage CSS pixels. */
+  overlay(ctx: CanvasRenderingContext2D): void
+}
 
 export interface ToolPointer {
   /** Document coordinates (fractional). */
@@ -128,6 +147,17 @@ export class Editor {
   filterPreview: ((ctx: CanvasRenderingContext2D) => void) | null = null
   /** Where the AI last drew, for its on-canvas cursor. */
   ai = { x: 0, y: 0, label: '', visible: false, busy: false }
+  /** The document's timeline settings (Motion). */
+  motion: DocMotion = defaultDocMotion()
+  /**
+   * The moment shown on the canvas while Motion is open, in seconds; null
+   * shows the artwork at rest. Tools paint in the active layer's own space,
+   * so painting still lands under the cursor when the layer is moved.
+   */
+  animTime: number | null = null
+  stageInterceptor: StageInterceptor | null = null
+  /** Called before undo/redo so open edit sessions (slider drags) are recorded first. */
+  beforeHistoryMove: (() => void) | null = null
   antsOffset = 0
   theme: ThemeColors = {
     ground: '#2e2e2e', checkA: '#ffffff', checkB: '#e3e3e3', shadow: 'rgba(0,0,0,0.45)',
@@ -160,6 +190,7 @@ export class Editor {
   private lastPointer: ToolPointer | null = null
   private antsTimer: number | null = null
   private dirtySent = false
+  private intercepting = false
 
   // ── Events ────────────────────────────────────────────────────────────
 
@@ -276,10 +307,12 @@ export class Editor {
     this.selection = null
     this.floating = null
     this.history.clear()
+    this.motion = defaultDocMotion()
+    if (this.animTime !== null) this.animTime = 0
     this.resizeBuffers()
     this.fitToWindow()
     this.syncDirty()
-    this.emit('doc', 'layers', 'selection', 'history', 'floating')
+    this.emit('doc', 'layers', 'selection', 'history', 'floating', 'motion')
   }
 
   private resizeBuffers(): void {
@@ -344,16 +377,19 @@ export class Editor {
       this.cancelFloating()
       return
     }
+    this.beforeHistoryMove?.()
     if (this.history.undo()) this.afterHistoryMove()
   }
 
   redo(): void {
     this.commitPending()
+    this.beforeHistoryMove?.()
     if (this.history.redo()) this.afterHistoryMove()
   }
 
   jumpHistory(count: number): void {
     this.commitPending()
+    this.beforeHistoryMove?.()
     this.history.jumpTo(count)
     this.afterHistoryMove()
   }
@@ -361,7 +397,7 @@ export class Editor {
   private afterHistoryMove(): void {
     this.syncDirty()
     this.invalidate()
-    this.emit('history', 'layers')
+    this.emit('history', 'layers', 'motion')
   }
 
   /**
@@ -418,6 +454,10 @@ export class Editor {
     }
     if (layer.kind === '3d') {
       if (!quiet) ui().toast('This is a 3D layer. Pick a 2D layer to paint, or use Make 2D in the 3D panel.')
+      return false
+    }
+    if (layer.generator) {
+      if (!quiet) ui().toast('This is an animated background layer; it redraws itself. Paint on another layer, or use Make 2D in the Effects panel.')
       return false
     }
     if (!layer.visible) {
@@ -515,11 +555,12 @@ export class Editor {
     this.invalidate()
   }
 
-  addLayer(opts: { name?: string; kind?: LayerKind; scene?: (layer: Layer) => LayerScene } = {}): Layer {
+  addLayer(opts: { name?: string; kind?: LayerKind; scene?: (layer: Layer) => LayerScene; init?: (layer: Layer) => void } = {}): Layer {
     const kind = opts.kind ?? 'raster'
     const count = this.layers.filter((l) => l.kind === kind).length + 1
     const layer = new Layer(this.width, this.height, opts.name ?? (kind === '3d' ? `3D layer ${count}` : `Layer ${count}`), kind)
     if (opts.scene) layer.scene = opts.scene(layer)
+    opts.init?.(layer)
     this.structural(kind === '3d' ? 'New 3D layer' : 'New layer', () => {
       const idx = this.layers.indexOf(this.activeLayer)
       this.layers.splice(idx + 1, 0, layer)
@@ -548,6 +589,22 @@ export class Editor {
     copy.ctx.drawImage(src.canvas, 0, 0)
     copy.opacity = src.opacity
     copy.blend = src.blend
+    copy.fx = cloneFx(src.fx).map((f) => ({ ...f, id: newId('lfx') }))
+    copy.clip = src.clip
+    copy.matte = src.matte ? { ...src.matte } : null
+    copy.generator = cloneGenerator(src.generator)
+    copy.motion = cloneMotion(src.motion)
+    // Keyframed effect settings follow the effects to their new ids.
+    if (copy.motion) {
+      src.fx.forEach((f, i) => {
+        for (const k of Object.keys(copy.motion!.tracks)) {
+          if (k.startsWith(`fx:${f.id}:`)) {
+            copy.motion!.tracks[k.replace(`fx:${f.id}:`, `fx:${copy.fx[i].id}:`)] = copy.motion!.tracks[k]
+            delete copy.motion!.tracks[k]
+          }
+        }
+      })
+    }
     copy.scene = src.scene ? src.scene.clone(copy) : null
     copy.scene?.render()
     this.structural('Duplicate layer', () => {
@@ -577,13 +634,23 @@ export class Editor {
       ui().toast('Layers can only be merged into a 2D layer. Use Make 2D on the 3D layer first.')
       return
     }
+    top.scene?.settle?.()
     this.structural('Merge down', () => {
       const merged = cloneCanvas(below.canvas)
       const c = ctx2d(merged)
       if (top.visible) {
+        // Effects, generators and mattes are baked into the merged pixels.
+        let img = hasLook(top) ? renderLayerAlone(top, this.layers, null, this.motion) : top.canvas
+        if (top.clip) {
+          const clipped = cloneCanvas(img)
+          const cc = ctx2d(clipped)
+          cc.globalCompositeOperation = 'destination-in'
+          cc.drawImage(below.canvas, 0, 0)
+          img = clipped
+        }
         c.globalAlpha = top.opacity
         c.globalCompositeOperation = top.blend
-        c.drawImage(top.canvas, 0, 0)
+        c.drawImage(img, 0, 0)
       }
       below.replaceCanvas(merged)
       this.layers.splice(idx, 1)
@@ -606,12 +673,24 @@ export class Editor {
   rasterizeLayer(id = this.activeId): void {
     const layer = this.layerById(id)
     if (!layer || layer.kind !== '3d') return
+    layer.scene?.settle?.()
     this.structural('Make 2D', () => {
       const flat = new Layer(this.width, this.height, layer.name.replace(/^3D /, ''))
       flat.ctx.drawImage(layer.canvas, 0, 0)
       flat.opacity = layer.opacity
       flat.blend = layer.blend
       flat.visible = layer.visible
+      flat.fx = cloneFx(layer.fx)
+      flat.clip = layer.clip
+      flat.matte = layer.matte ? { ...layer.matte } : null
+      // The 3D turntable and 3D keyframes need a scene; every other part of the animation carries over.
+      const motion = cloneMotion(layer.motion)
+      if (motion) {
+        motion.effects = motion.effects.filter((e) => e.type !== 'turntable')
+        for (const k of Object.keys(motion.tracks)) if (k.startsWith('obj:') || k.startsWith('scene:')) delete motion.tracks[k]
+        delete motion.objPaths
+      }
+      flat.motion = motion
       this.layers[this.layers.indexOf(layer)] = flat
       this.activeId = flat.id
     })
@@ -1027,18 +1106,15 @@ export class Editor {
 
   /** All visible layers composited (without previews). */
   flattened(background: RGBA | null = null): HTMLCanvasElement {
+    // 3D layers may still show a quick preview: finish their renders first.
+    for (const l of this.layers) l.scene?.settle?.()
     const out = createCanvas(this.width, this.height)
     const c = ctx2d(out)
     if (background) {
       c.fillStyle = toCss(background)
       c.fillRect(0, 0, this.width, this.height)
     }
-    for (const l of this.layers) {
-      if (!l.visible) continue
-      c.globalAlpha = l.opacity
-      c.globalCompositeOperation = l.blend
-      c.drawImage(l.canvas, 0, 0)
-    }
+    composeLayers(c, this.layers, this.width, this.height, { t: null, doc: this.motion })
     if (this.floating) {
       c.globalAlpha = 1
       c.globalCompositeOperation = 'source-over'
@@ -1153,11 +1229,43 @@ export class Editor {
     this.view.panY = clamp(this.view.panY, m - h, this.stageH - m)
   }
 
+  // ── Motion poses ──────────────────────────────────────────────────────
+
+  /** A layer's animated pose at the shown moment; null at rest or with Motion closed. */
+  layerPose(layer: Layer): Pose | null {
+    return this.animTime === null ? null : poseOf(layer, this.animTime, this.motion)
+  }
+
+  /** Layer space → document space at the shown moment, or null at rest. */
+  layerMatrix(layer: Layer): DOMMatrix | null {
+    const p = this.layerPose(layer)
+    return p ? poseMatrix(layer, p) : null
+  }
+
+  /** Maps a document point into a layer's own pixel space at the shown moment. */
+  docToLayer(layer: Layer, x: number, y: number): Point {
+    const p = this.layerPose(layer)
+    if (!p) return { x, y }
+    if (p.tile) {
+      const w = layer.width, h = layer.height
+      const m0 = poseMatrix(layer, { ...p, x: 0, y: 0 })
+      const q = m0.inverse().transformPoint(new DOMPoint(x - wrap(p.x, w), y - wrap(p.y, h)))
+      return { x: wrap(q.x, w), y: wrap(q.y, h) }
+    }
+    const q = poseMatrix(layer, p).inverse().transformPoint(new DOMPoint(x, y))
+    return { x: q.x, y: q.y }
+  }
+
   // ── Input ─────────────────────────────────────────────────────────────
 
-  private toPointer(ev: PointerEvent | MouseEvent, rect: DOMRect, button?: number): ToolPointer {
+  /**
+   * `mapped` gives coordinates in the active layer's space (what tools paint
+   * in); otherwise they are plain document coordinates.
+   */
+  private toPointer(ev: PointerEvent | MouseEvent, rect: DOMRect, button?: number, mapped = true): ToolPointer {
     const sx = ev.clientX - rect.left, sy = ev.clientY - rect.top
-    const d = this.screenToDoc(sx, sy)
+    const doc = this.screenToDoc(sx, sy)
+    const d = mapped && this.animTime !== null ? this.docToLayer(this.activeLayer, doc.x, doc.y) : doc
     const pe = ev as PointerEvent
     const isPen = pe.pointerType === 'pen'
     return {
@@ -1188,6 +1296,14 @@ export class Editor {
       return
     }
     if (ev.button !== 0 && ev.button !== 2) return
+    if (ev.button === 0 && this.stageInterceptor?.down(this.toPointer(ev, rect, 0, false))) {
+      this.intercepting = true
+      this.pointerDown = true
+      this.activeButton = 0
+      el.setPointerCapture(ev.pointerId)
+      this.invalidateOverlay()
+      return
+    }
     const p = this.toPointer(ev, rect)
     // Alt-click with painting tools samples a color, like an eyedropper.
     if (p.alt && this.tool && ['brush', 'pencil', 'fill', 'gradient'].includes(this.tool.id)) {
@@ -1215,7 +1331,14 @@ export class Editor {
       return
     }
     const p = this.toPointer(ev, rect, this.activeButton)
-    this.hover = { x: p.x, y: p.y }
+    this.hover = this.screenToDoc(p.sx, p.sy)
+    if (this.intercepting) {
+      this.stageInterceptor?.move(this.toPointer(ev, rect, 0, false))
+      this.needOverlay = true
+      this.schedule()
+      this.emit('cursor')
+      return
+    }
     this.lastPointer = p
     if (this.pointerDown) {
       const events = typeof ev.getCoalescedEvents === 'function' ? ev.getCoalescedEvents() : []
@@ -1226,7 +1349,10 @@ export class Editor {
       }
     } else {
       this.tool?.hover?.(p)
-      this.updateCursor(p)
+      const claimed = this.stageInterceptor?.cursor(this.toPointer(ev, rect, 0, false)) ?? null
+      if (claimed) {
+        if (el.style.cursor !== claimed) el.style.cursor = claimed
+      } else this.updateCursor(p)
     }
     this.needOverlay = true
     this.schedule()
@@ -1243,6 +1369,13 @@ export class Editor {
     }
     if (!this.pointerDown) return
     this.pointerDown = false
+    if (this.intercepting) {
+      this.intercepting = false
+      this.stageInterceptor?.up(this.toPointer(ev, el.getBoundingClientRect(), 0, false))
+      this.updateCursor()
+      this.invalidate()
+      return
+    }
     const p = this.toPointer(ev, el.getBoundingClientRect(), this.activeButton)
     this.tool?.up?.(p)
     this.updateCursor(p)
@@ -1341,32 +1474,31 @@ export class Editor {
 
   private composite(): void {
     const c = this.compCtx
+    c.setTransform(1, 0, 0, 1, 0, 0)
     c.globalAlpha = 1
     c.globalCompositeOperation = 'source-over'
     c.clearRect(0, 0, this.width, this.height)
     const previewing = this.hasPreview()
     const active = this.activeLayer
-    for (const l of this.layers) {
-      if (!l.visible) continue
-      let src = l.canvas
-      const floatingHere = this.floating?.layer === l
-      if ((l === active && previewing) || floatingHere) {
-        const t = this.tmpCtx
-        t.save()
-        t.clearRect(0, 0, this.width, this.height)
-        t.drawImage(l.canvas, 0, 0)
+    composeLayers(c, this.layers, this.width, this.height, {
+      t: this.animTime,
+      doc: this.motion,
+      source: (l) => {
+        const floatingHere = this.floating?.layer === l
+        if (!((l === active && previewing) || floatingHere)) return null
+        const tc = this.tmpCtx
+        tc.save()
+        tc.clearRect(0, 0, this.width, this.height)
+        tc.drawImage(l.canvas, 0, 0)
         if (l === active) {
-          if (this.filterPreview) this.filterPreview(t)
-          if (this.tool?.hasPreview?.()) this.tool.preview?.(t)
+          if (this.filterPreview) this.filterPreview(tc)
+          if (this.tool?.hasPreview?.()) this.tool.preview?.(tc)
         }
-        if (floatingHere) drawFloating(t, this.floating!)
-        t.restore()
-        src = this.tmp
+        if (floatingHere) drawFloating(tc, this.floating!)
+        tc.restore()
+        return this.tmp
       }
-      c.globalAlpha = l.opacity
-      c.globalCompositeOperation = l.blend
-      c.drawImage(src, 0, 0)
-    }
+    })
     c.globalAlpha = 1
     c.globalCompositeOperation = 'source-over'
   }
@@ -1458,6 +1590,16 @@ export class Editor {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     const { zoom, panX, panY } = this.view
 
+    // While Motion shows the active layer moved, its selection and tool
+    // handles move with it (they live in the layer's own space).
+    const lm = this.layerMatrix(this.activeLayer)
+    if (lm) {
+      const v = new DOMMatrix([zoom, 0, 0, zoom, panX, panY])
+      const s = v.multiply(lm).multiply(v.inverse())
+      ctx.save()
+      ctx.transform(s.a, s.b, s.c, s.d, s.e, s.f)
+    }
+
     if (this.selection) {
       ctx.save()
       ctx.translate(panX, panY)
@@ -1474,11 +1616,13 @@ export class Editor {
     }
 
     this.tool?.overlay?.(ctx)
+    if (lm) ctx.restore()
+    this.stageInterceptor?.overlay(ctx)
 
     const r = this.tool?.brushRadius?.()
-    if (r && this.hover && !this.panning && !this.spaceHeld) {
+    if (r && this.hover && !this.panning && !this.spaceHeld && !this.intercepting) {
       const p = this.docToScreen(this.hover.x, this.hover.y)
-      const rad = Math.max(1.5, r * zoom)
+      const rad = Math.max(1.5, r * zoom * (lm ? Math.hypot(lm.a, lm.b) : 1))
       ctx.save()
       ctx.lineWidth = 1
       ctx.strokeStyle = 'rgba(0,0,0,0.75)'
@@ -1545,6 +1689,8 @@ export function drawFloating(ctx: CanvasRenderingContext2D, f: Floating): void {
   ctx.drawImage(f.canvas, -Math.abs(b.w) / 2, -Math.abs(b.h) / 2, Math.abs(b.w), Math.abs(b.h))
   ctx.restore()
 }
+
+const wrap = (a: number, n: number): number => ((a % n) + n) % n
 
 /** Paint's "transparent selection": pixels matching `color` become clear. */
 export function knockOut(canvas: HTMLCanvasElement, color: RGBA): void {

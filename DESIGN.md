@@ -52,6 +52,17 @@ Text is left-aligned throughout. Panels are docked flush and separated by hairli
 3. **The AI is a visible collaborator.** It has its own cursor, its own color and its own tag in history, so it's never unclear who drew what.
 4. **The keyboard reaches everything.** Every tool shows its shortcut, and every dialog is navigable without a mouse.
 
+## Motion (the animation timeline)
+
+Modeled on Figma Motion: a timeline docked across the bottom with one row per layer, keyed properties and loops beneath it, and the easing handle on the line between two keyframes.
+
+- **The playhead and selected keyframes use the live pigment.** "Now" is drawn in the paint you're holding, which is the same rule as the active tool and slider fills. Everything else on the timeline stays neutral grey, so the canvas remains the only thing with color.
+- **The timecode is the panel's one display moment.** It's set in Bricolage at 18px with tabular figures. The labels around it stay in Instrument Sans.
+- **Red appears only on Auto-key.** Recording is the one place a warning color belongs: while Auto-key is on, every change becomes a keyframe.
+- **Diamonds have three states.** A filled diamond means a keyframe at the playhead, an outline with a dot means the property is animated, and a plain outline means the property is not animated.
+- **Loops are bands, not keyframes.** A loop spans the whole timeline and shows one wave per cycle, because its cycles are whole numbers and it ends where it began.
+- **The Motion panel leads the dock while the timeline is open**, since it's the panel in use. The color picker moves below it.
+
 ## Review against the brief: what changed
 
 - **Accent.** The first draft used a fixed brand blue. That's the default for any dark-grey creative app, so the accent now comes from the live pigment. Blue-violet survives only as the AI's color, where it means something.

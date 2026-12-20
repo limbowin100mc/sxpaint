@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, type ReactNode } from 'react'
 import {
   AlignCenter, AlignLeft, AlignRight, Bold, Check, ChevronDown, Crop, Italic, Lasso, Maximize, Minimize2, RotateCcw,
-  SquareDashed, Strikethrough, Trash2, Underline, WandSparkles, FlipHorizontal2, ScanLine
+  SquareDashed, Strikethrough, Trash2, Underline, WandSparkles, FlipHorizontal2, ScanLine, Plus
 } from 'lucide-react'
 import { BRUSH_TYPES, brushPreview } from '../engine/brushes'
 import { editor } from '../engine/editor'
+import { useFonts } from '../engine/fonts'
 import { SHAPES, shapeGeometry, curveGeometry } from '../engine/shapes'
 import { cropTool } from '../engine/tools'
 import { useEditor } from '../hooks/useEditor'
@@ -289,15 +290,20 @@ function TextOptions(): ReactNode {
     ui().setOption('text', p)
     editor.emit('tool')
   }
+  const loaded = useFonts((s) => s.families)
+  const fonts = [...new Set([...loaded, ...FONTS, o.font])]
   return (
     <>
       <Select
         label="Font"
         value={o.font}
         style={{ width: 190, fontFamily: `"${o.font}"` }}
-        options={FONTS.map((f) => ({ value: f, label: f.replace(' Variable', '') }))}
+        options={fonts.map((f) => ({ value: f, label: f.replace(' Variable', '') }))}
         onChange={(font) => set({ font })}
       />
+      <IconButton label="Add a font from Google Fonts or a file" onClick={() => ui().openDialog('load-font')}>
+        <Plus size={15} />
+      </IconButton>
       <Slider label="Size" value={o.size} min={6} max={400} curve unit="px" onChange={(size) => set({ size })} />
       <Divider />
       <div className="options__group">

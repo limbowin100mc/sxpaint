@@ -1,9 +1,11 @@
 import { app, BrowserWindow, clipboard, ClipboardItem, dialog, ipcMain, shell } from 'electron'
 import { readFile, writeFile, mkdir } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
-import { basename, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import type { AppInfo, FileFilter, OpenedFile, TitleBarColors } from '../shared/ipc'
 import { startBridge, getBridgeStatus, getBridgePort } from './bridge'
+import { registerSegmentIpc } from './segment/host'
+import { fetchGoogleFont, fetchGoogleFontOutline } from './fonts'
 
 const TITLE_BAR_HEIGHT = 40
 const isDev = !!process.env['ELECTRON_RENDERER_URL']
@@ -171,8 +173,21 @@ function registerIpc(): void {
     return res.canceled || !res.filePath ? null : res.filePath
   })
 
+  ipcMain.handle('file:pick-folder', async (_e, title: string) => {
+    if (!mainWindow) return null
+    const res = await dialog.showOpenDialog(mainWindow, { title, properties: ['openDirectory', 'createDirectory'] })
+    return res.canceled || res.filePaths.length === 0 ? null : res.filePaths[0]
+  })
+
   ipcMain.handle('file:write', async (_e, path: string, data: Uint8Array) => {
+    // Exports write into subfolders (icons/…) that may not exist yet.
+    await mkdir(dirname(path), { recursive: true })
     await writeFile(path, Buffer.from(data))
+  })
+
+  ipcMain.handle('file:open-with-system', async (_e, path: string) => {
+    const problem = await shell.openPath(path)
+    if (problem) throw new Error(problem)
   })
 
   ipcMain.handle('clipboard:write-image', async (_e, png: Uint8Array) => {
@@ -230,6 +245,11 @@ function registerIpc(): void {
   })
 
   ipcMain.handle('bridge:status', () => getBridgeStatus())
+
+  ipcMain.handle('font:google', (_e, family: string, weights: number[], italic: boolean) => fetchGoogleFont(family, weights ?? [], !!italic))
+  ipcMain.handle('font:google-outline', (_e, family: string, weight: number, italic: boolean) => fetchGoogleFontOutline(family, weight, !!italic))
+
+  registerSegmentIpc(() => mainWindow)
 }
 
 const gotLock = app.requestSingleInstanceLock()

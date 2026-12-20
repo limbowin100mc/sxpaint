@@ -11,3 +11,13 @@ export interface BridgeDiscovery {
   /** How to start sxpaint again (used by the MCP server when the app is closed). */
   launch: { command: string; args: string[] }
 }
+
+/** The app's answer to a client's `hello`. */
+export interface BridgeWelcome {
+  type: 'welcome'
+  app: 'sxpaint'
+  /** The app's version (package.json). */
+  version: string
+  /** Methods this build of the app answers. Absent in apps built before the check existed. */
+  methods?: string[]
+}

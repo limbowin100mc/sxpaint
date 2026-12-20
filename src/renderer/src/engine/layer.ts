@@ -1,4 +1,35 @@
 import { createCanvas, ctx2d, newId } from './geom'
+import type { LayerMotion, SceneAnim } from '../motion/model'
+
+/** A live effect on a layer (see fx/defs.ts). */
+export interface LayerFx {
+  id: string
+  type: string
+  on: boolean
+  params: Record<string, number | string>
+}
+
+export type MatteMode = 'alpha' | 'alpha-inverted' | 'luma' | 'luma-inverted'
+
+/** Another layer whose pixels decide where this one shows (a track matte). */
+export interface LayerMatte {
+  layer: string
+  mode: MatteMode
+}
+
+/** Procedural content redrawn for every frame (particles, animated gradients…). */
+export interface LayerGenerator {
+  type: string
+  params: Record<string, number | string>
+}
+
+export function cloneFx(fx: LayerFx[]): LayerFx[] {
+  return fx.map((f) => ({ ...f, params: { ...f.params } }))
+}
+
+export function cloneGenerator(g: LayerGenerator | null): LayerGenerator | null {
+  return g ? { type: g.type, params: { ...g.params } } : null
+}
 
 export type BlendMode =
   | 'source-over' | 'multiply' | 'screen' | 'overlay' | 'darken' | 'lighten'
@@ -41,6 +72,33 @@ export interface SceneTransform {
   mirrorY: boolean
 }
 
+/** A temporary pose for one render of a 3D layer; the scene itself is unchanged. */
+export interface ScenePose {
+  /** Turns each object in place about its own vertical axis, radians (Motion's turntable). */
+  spin: number
+  /**
+   * Turns the whole scene as one rigid piece around `pivot` (world units),
+   * radians. `center` also slides the pivot onto the middle of the view, so
+   * the camera looks at it straight on wherever it sits on the canvas.
+   * `lean` then tips whatever faces the camera forward (top toward the
+   * viewer), radians. Unlike a tilt of the objects, it stays the same through
+   * a full turn, so a glossy back never ends up mirroring the lights above.
+   */
+  orbit?: { yaw: number; pitch: number; lean?: number; pivot: { x: number; y: number; z: number }; center?: boolean }
+  /** False leaves out the shadow the objects cast on the canvas behind them. */
+  ground?: boolean
+  /** Keyframed objects, lights and camera at this moment (Motion). */
+  anim?: SceneAnim | null
+  /** True asks for the scene's full-quality render; false for the quick one. Default: renderMode.final. */
+  final?: boolean
+}
+
+/**
+ * Set while frames are rendered for an export, so 3D layers give their full
+ * quality. Live playback leaves it off and gets the quick render.
+ */
+export const renderMode = { final: false }
+
 /**
  * A 3D layer's scene. Implemented by the 3D module; the layer canvas always
  * holds the latest render so the compositor can treat every layer alike.
@@ -57,6 +115,13 @@ export interface LayerScene {
    * scene so the old one stays intact for undo.
    */
   transformed(t: SceneTransform): LayerScene
+  /**
+   * Renders a pose into `out` without touching the layer canvas (Motion's
+   * turntable loop, and the turning icons of a web export).
+   */
+  renderPosed?(out: HTMLCanvasElement, pose: ScenePose): void
+  /** Finishes any render still pending, so the layer canvas holds the final picture. */
+  settle?(): void
   dispose(): void
 }
 
@@ -76,6 +141,16 @@ export class Layer {
   canvas: HTMLCanvasElement
   ctx: CanvasRenderingContext2D
   scene: LayerScene | null = null
+  /** Keyframes and loops (Motion). Edited through the motion module, with undo. */
+  motion: LayerMotion | null = null
+  /** Live effects, applied in order when compositing. */
+  fx: LayerFx[] = []
+  /** Show only where the layer below has pixels (a clipping mask). */
+  clip = false
+  /** Show only where another layer has pixels (a track matte); that layer is hidden. */
+  matte: LayerMatte | null = null
+  /** Procedural content; the canvas holds its first frame. */
+  generator: LayerGenerator | null = null
   /** Bumped whenever pixels change, so thumbnails know when to refresh. */
   version = 0
 

@@ -3,8 +3,10 @@
 import { build } from 'esbuild'
 import { fileURLToPath } from 'node:url'
 import { dirname, resolve } from 'node:path'
+import { readFileSync } from 'node:fs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const pkg = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8'))
 
 await build({
   entryPoints: [resolve(root, 'src/mcp/server.ts')],
@@ -15,5 +17,6 @@ await build({
   format: 'cjs',
   banner: { js: '#!/usr/bin/env node' },
   alias: { '@shared': resolve(root, 'src/shared') },
+  define: { __SXPAINT_VERSION__: JSON.stringify(pkg.version) },
   logLevel: 'info'
 })

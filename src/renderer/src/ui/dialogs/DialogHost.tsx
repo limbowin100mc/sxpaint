@@ -6,6 +6,9 @@ import { FilterDialog } from './FilterDialog'
 import { RemoveBgDialog } from './RemoveBgDialog'
 import { ResizeDialog } from './ResizeDialog'
 import { AboutDialog, NewImageDialog, ShortcutsDialog, UnsavedDialog } from './AppDialogs'
+import { ExportMotionDialog } from '../../motion'
+import { ExportSidebarDialog } from '../../web'
+import { AddGeneratorDialog, LoadFontDialog } from '../../fx'
 
 export function DialogHost(): ReactNode {
   const dialog = useUi((s) => s.dialog)
@@ -31,6 +34,14 @@ export function DialogHost(): ReactNode {
       return <CanvasSizeDialog onClose={close} />
     case 'remove-bg':
       return <RemoveBgDialog onClose={close} />
+    case 'export-motion':
+      return <ExportMotionDialog onClose={close} />
+    case 'export-sidebar':
+      return <ExportSidebarDialog onClose={close} />
+    case 'add-generator':
+      return <AddGeneratorDialog onClose={close} />
+    case 'load-font':
+      return <LoadFontDialog onClose={close} />
     default:
       return null
   }

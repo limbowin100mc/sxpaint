@@ -4,10 +4,11 @@ import { ui } from '../state/store'
 import { exportGlbWithDialog } from './api'
 import { ensureScene, makePrimitive, naturalSize, objectName, visibleCenter } from './objects'
 import { SceneLayer } from './scene-layer'
-import { activeScene, allScenes, sceneEdit, selectedObjectId, threeState } from './state'
-import { deleteSelectedObject, duplicateSelectedObject } from './tool'
+import { newId } from '../engine/geom'
+import { activeScene, allScenes, sceneEdit, selectNode, selectedNodeId, selectedNodeIds, threeState } from './state'
+import { deleteSelectedObject, duplicateSelectedObject, groupSelected, ungroupSelected } from './tool'
 import { resetView, setView3d } from './ThreeOptions'
-import { PRIMITIVES, SHAPE_LABELS, type PrimitiveShape } from './types'
+import { LIGHT_KINDS, PRIMITIVES, SHAPE_LABELS, type LightKind, type PrimitiveShape } from './types'
 
 export function newSceneLayer(): void {
   editor.addLayer({ kind: '3d', scene: (l) => new SceneLayer(l) })
@@ -23,11 +24,40 @@ export function insertAtCenter(shape: PrimitiveShape): void {
   const scene = ensureScene()
   if (scene !== existing) obj.name = objectName(scene, shape)
   sceneEdit(scene, `Add ${SHAPE_LABELS[shape].toLowerCase()}`, () => scene.addObject(obj))
-  st.set({ selectedId: obj.id, shape, mode: 'select' })
+  st.set({ selectedId: obj.id, picked: [], shape, mode: 'select' })
   editor.invalidateOverlay()
 }
 
-const hasSelection = (): boolean => !!selectedObjectId()
+const hasSelection = (): boolean => !!selectedNodeId()
+
+/** Adds a light above and in front of the canvas, at its upper left, aimed at its middle. */
+export function addLight(kind: LightKind): void {
+  editor.setTool('3d')
+  const scene = ensureScene()
+  const w = editor.width, h = editor.height
+  const label = LIGHT_KINDS.find((k) => k.id === kind)!.label
+  const id = newId('light')
+  sceneEdit(scene, `Add ${label.toLowerCase()} light`, () =>
+    scene.addLight({
+      id,
+      name: `${label} light ${scene.lights.filter((l) => l.kind === kind).length + 1}`,
+      kind,
+      position: { x: w * 0.22, y: h * 0.18, z: scene.distance * 0.6 },
+      target: { x: w / 2, y: h / 2, z: 0 },
+      color: '#ffffff',
+      power: kind === 'sun' ? 1 : 1.5,
+      radius: kind === 'sun' ? 2 : Math.round(Math.min(w, h) * 0.03),
+      width: Math.round(Math.min(w, h) * 0.4),
+      height: Math.round(Math.min(w, h) * 0.4),
+      angle: 50,
+      blend: 0.35,
+      shadows: true
+    })
+  )
+  selectNode(id)
+  threeState().set({ mode: 'select' })
+  editor.invalidateOverlay()
+}
 
 export function registerThreeCommands(): void {
   const cmds: Command[] = [
@@ -62,6 +92,15 @@ export function registerThreeCommands(): void {
     { id: '3d.delete-object', label: 'Delete 3D object', group: '3D', enabled: hasSelection, run: deleteSelectedObject },
     { id: '3d.duplicate-object', label: 'Duplicate 3D object', group: '3D', enabled: hasSelection, run: duplicateSelectedObject },
     {
+      id: '3d.group',
+      label: 'Group 3D objects',
+      group: '3D',
+      enabled: () => selectedNodeIds().some((id) => activeScene()?.nodeKind(id) !== 'light'),
+      run: groupSelected
+    },
+    { id: '3d.ungroup', label: 'Ungroup', group: '3D', enabled: () => !!activeScene()?.getGroup(selectedNodeId() ?? ''), run: ungroupSelected },
+    ...LIGHT_KINDS.map<Command>((k) => ({ id: `3d.light.${k.id}`, label: `Add ${k.label.toLowerCase()} light`, group: '3D', run: () => addLight(k.id) })),
+    {
       id: '3d.make-2d',
       label: 'Make 2D',
       group: '3D',
@@ -92,6 +131,10 @@ export const THREE_MENU: string[] = [
   '-',
   '3d.duplicate-object',
   '3d.delete-object',
+  '3d.group',
+  '3d.ungroup',
+  '-',
+  ...LIGHT_KINDS.map((k) => `3d.light.${k.id}`),
   '-',
   '3d.make-2d',
   '3d.export-glb'

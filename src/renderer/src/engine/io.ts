@@ -3,9 +3,21 @@
 
 import { editor } from './editor'
 import { createCanvas, ctx2d } from './geom'
-import { Layer, BLEND_IDS, type BlendMode } from './layer'
+import {
+  Layer, BLEND_IDS, cloneFx, cloneGenerator, type BlendMode, type LayerFx, type LayerGenerator, type MatteMode
+} from './layer'
 import { ui } from '../state/store'
 import type { FileFilter } from '@shared/ipc'
+import { readDocMotion, readLayerMotion } from '../motion/codec'
+import { cloneDocMotion, cloneMotion, type DocMotion, type LayerMotion } from '../motion/model'
+
+/** Live effects from a file, keeping only well-formed entries. */
+function readFx(raw: unknown): LayerFx[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter((f): f is LayerFx => !!f && typeof f.type === 'string' && typeof f.id === 'string' && !!f.params && typeof f.params === 'object')
+    .map((f) => ({ id: f.id, type: f.type, on: f.on !== false, params: { ...f.params } }))
+}
 
 export type ExportFormat = 'png' | 'jpg' | 'webp' | 'bmp'
 
@@ -40,6 +52,12 @@ interface SxpLayer {
   paper?: boolean
   png: string
   scene?: unknown
+  motion?: LayerMotion
+  fx?: LayerFx[]
+  clip?: boolean
+  /** Track matte: the index of the matte layer in `layers`. */
+  matte?: { index: number; mode: MatteMode }
+  generator?: LayerGenerator
 }
 
 interface SxpFile {
@@ -49,6 +67,8 @@ interface SxpFile {
   height: number
   activeIndex: number
   layers: SxpLayer[]
+  /** Timeline settings; present when any layer is animated. */
+  motion?: DocMotion
 }
 
 function extOf(path: string): string {
@@ -133,16 +153,25 @@ export async function encodeProject(): Promise<Uint8Array> {
       locked: l.locked,
       paper: l.paper,
       png: bytesToBase64(png),
-      scene: l.scene?.serialize()
+      scene: l.scene?.serialize(),
+      motion: cloneMotion(l.motion) ?? undefined,
+      ...(l.fx.length ? { fx: cloneFx(l.fx) } : {}),
+      ...(l.clip ? { clip: true } : {}),
+      ...(l.matte && editor.layers.some((m) => m.id === l.matte!.layer)
+        ? { matte: { index: editor.layers.findIndex((m) => m.id === l.matte!.layer), mode: l.matte.mode } }
+        : {}),
+      ...(l.generator ? { generator: cloneGenerator(l.generator)! } : {})
     })
   }
+  const animated = layers.some((l) => l.motion || l.generator) || !!editor.motion.camera
   const file: SxpFile = {
     format: 'sxpaint',
     version: 1,
     width: editor.width,
     height: editor.height,
     activeIndex: editor.layers.indexOf(editor.activeLayer),
-    layers
+    layers,
+    motion: animated ? cloneDocMotion(editor.motion) : undefined
   }
   return new TextEncoder().encode(JSON.stringify(file))
 }
@@ -186,7 +215,7 @@ export async function decodeImage(bytes: Uint8Array, mime?: string): Promise<HTM
   return c
 }
 
-async function decodeProject(bytes: Uint8Array): Promise<{ layers: Layer[]; active: number }> {
+async function decodeProject(bytes: Uint8Array): Promise<{ layers: Layer[]; active: number; motion: DocMotion | null }> {
   const file = JSON.parse(new TextDecoder().decode(bytes)) as SxpFile
   if (file.format !== 'sxpaint') throw new Error('This file is not an sxpaint project.')
   const layers: Layer[] = []
@@ -203,10 +232,27 @@ async function decodeProject(bytes: Uint8Array): Promise<{ layers: Layer[]; acti
       if (sceneCodec.restore && sl.scene) sceneCodec.restore(layer, sl.scene)
       else layer.kind = 'raster'
     }
+    layer.motion = readLayerMotion(sl.motion, layer.kind === '3d')
+    layer.fx = readFx(sl.fx)
+    layer.clip = sl.clip === true
+    if (sl.generator && typeof sl.generator.type === 'string' && sl.generator.params && typeof sl.generator.params === 'object') {
+      layer.generator = { type: sl.generator.type, params: { ...sl.generator.params } }
+    }
     layers.push(layer)
   }
   if (layers.length === 0) throw new Error('This project has no layers.')
-  return { layers, active: Math.max(0, Math.min(layers.length - 1, file.activeIndex)) }
+  // Mattes point at layers by index in the file.
+  file.layers.forEach((sl, i) => {
+    const m = sl.matte
+    if (m && Number.isInteger(m.index) && layers[m.index] && m.index !== i) {
+      layers[i].matte = { layer: layers[m.index].id, mode: (['alpha', 'alpha-inverted', 'luma', 'luma-inverted'] as MatteMode[]).includes(m.mode) ? m.mode : 'alpha' }
+    }
+  })
+  return {
+    layers,
+    active: Math.max(0, Math.min(layers.length - 1, file.activeIndex)),
+    motion: file.motion ? readDocMotion(file.motion) : null
+  }
 }
 
 const MIME: Record<string, string> = { svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', bmp: 'image/bmp', ico: 'image/x-icon', avif: 'image/avif' }
@@ -215,8 +261,12 @@ const MIME: Record<string, string> = { svg: 'image/svg+xml', png: 'image/png', j
 export async function openBytes(bytes: Uint8Array, name: string, path: string | null): Promise<void> {
   const ext = extOf(name)
   if (ext === 'sxp') {
-    const { layers, active } = await decodeProject(bytes)
+    const { layers, active, motion } = await decodeProject(bytes)
     editor.replaceDocument(layers, name, path)
+    if (motion) {
+      editor.motion = motion
+      editor.emit('motion')
+    }
     editor.setActiveLayer(layers[active].id)
   } else {
     const img = await decodeImage(bytes, MIME[ext])
@@ -273,7 +323,7 @@ export async function saveToPath(path: string, quality = 0.92): Promise<void> {
   const format = formatFromPath(path) ?? 'png'
   const bytes = format === 'sxp' ? await encodeProject() : await exportImageBytes(format, quality)
   await window.sxpaint?.writeFile(path, bytes)
-  if (format === 'sxp' || editor.layers.length === 1) {
+  if (format === 'sxp' || (editor.layers.length === 1 && !editor.layers[0].motion)) {
     editor.setDocInfo(baseName(path), path)
     editor.markSaved()
   } else {
@@ -286,8 +336,8 @@ export async function saveToPath(path: string, quality = 0.92): Promise<void> {
 export async function save(): Promise<boolean> {
   const path = editor.path
   const fmt = path ? formatFromPath(path) : null
-  // Layered work saved to a flat format would lose layers, so ask where to save.
-  if (!path || !fmt || (fmt !== 'sxp' && editor.layers.length > 1)) return saveAs()
+  // Layered or animated work saved to a flat format would lose it, so ask where to save.
+  if (!path || !fmt || (fmt !== 'sxp' && (editor.layers.length > 1 || editor.layers.some((l) => l.motion)))) return saveAs()
   try {
     await saveToPath(path)
     ui().toast(`Saved ${baseName(path)}`)
@@ -299,7 +349,7 @@ export async function save(): Promise<boolean> {
 }
 
 export async function saveAs(preferred?: ExportFormat | 'sxp'): Promise<boolean> {
-  const layered = editor.layers.length > 1 || editor.layers.some((l) => l.kind === '3d')
+  const layered = editor.layers.length > 1 || editor.layers.some((l) => l.kind === '3d' || l.motion)
   const first = preferred ?? (layered ? 'sxp' : 'png')
   const order: (ExportFormat | 'sxp')[] = [first, ...(['sxp', 'png', 'jpg', 'webp', 'bmp'] as const).filter((f) => f !== first)]
   const stem = editor.name.replace(/\.[^.]+$/, '') || 'Untitled'
