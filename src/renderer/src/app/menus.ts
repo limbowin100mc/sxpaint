@@ -22,6 +22,7 @@ export const MENUS: MenuDef[] = [
       { label: 'Export as', submenu: ['file.export-png', 'file.export-jpg', 'file.export-webp', 'file.export-bmp'] },
       'motion.export',
       'web.export-sidebar',
+      'file.export-web-component',
       '-', 'file.import', '-', 'file.quit'
     ]
   },

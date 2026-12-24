@@ -7,6 +7,22 @@ import { cropTool } from '../engine/tools'
 import { ui, useUi, type SelectMode, type ToolId } from '../state/store'
 import { confirmDiscard } from './session'
 import { analyzeDocument, clearSegments, downloadAllSegments, openPhotoWithDialog, usePhoto } from '../photo/segments'
+import { importModelFile, isModelFile } from '../three/ModelSection'
+import { exportWebComponent } from '../web/component'
+
+/** The whole document as a web component (video, poster, React and a custom element) in a folder the user picks. */
+async function exportComponentWithDialog(): Promise<void> {
+  const api = window.sxpaint
+  const folder = await api?.pickFolder('Choose a folder for the web component')
+  if (!folder) return
+  try {
+    ui().toast('Exporting the web component…', 'info')
+    const out = await exportWebComponent({ folder }, () => editor.activeLayer)
+    ui().toast(`Exported ${String(out.component)} (${(out.files as unknown[]).length} files). Open index.html to preview it.`, 'info')
+  } catch (err) {
+    ui().toast((err as Error).message, 'error')
+  }
+}
 
 const hasSelection = (): boolean => !!editor.selection || !!editor.floating
 const paintable = (): boolean => editor.canPaint(editor.activeLayer, true)
@@ -79,6 +95,13 @@ export async function newDocument(): Promise<void> {
 }
 
 export async function openDocument(path?: string): Promise<void> {
+  if (path && isModelFile(path)) {
+    // A 3D model opens into the picture rather than replacing it.
+    const f = await window.sxpaint?.readFile(path)
+    if (f) await importModelFile(f.data, f.name, f.path)
+    else ui().toast(`Couldn't read ${path}.`, 'error')
+    return
+  }
   if (!(await confirmDiscard())) return
   if (path) {
     try {
@@ -100,6 +123,7 @@ export function registerAppCommands(): void {
     exportAs('jpg', 'JPEG image'),
     exportAs('webp', 'WebP image'),
     exportAs('bmp', 'Bitmap image'),
+    { id: 'file.export-web-component', label: 'Export web component…', group: 'File', run: () => void exportComponentWithDialog() },
     { id: 'file.import', label: 'Insert image from file…', shortcut: 'Ctrl+Shift+O', group: 'File', run: () => void importAsFloating() },
     { id: 'file.quit', label: 'Exit', group: 'File', run: () => window.close() },
 

@@ -139,6 +139,12 @@
   white-space: nowrap;
 }
 
+.three-row__name .three-row__meta {
+  flex: none;
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
 .three-row__dot {
   width: 9px;
   height: 9px;
@@ -211,6 +217,7 @@
 
 .three-footer {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   padding: 8px 10px;
   border-top: 1px solid var(--line-soft);
@@ -256,7 +263,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12px;
+  font-size: var(--fs-xs);
 }
 .three-mod__fields {
   display: flex;
@@ -271,3 +278,885 @@
   font-size: 11px;
   color: var(--danger);
 }
+
+.three-material {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.three-section__subtitle {
+  margin-top: 4px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.three-texture {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border-radius: var(--r-sm);
+  box-shadow: inset 0 0 0 1px var(--line-soft);
+}
+
+.three-texture__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.three-texture__row .select {
+  flex: 1;
+  min-width: 0;
+}
+
+.three-row-buttons .input {
+  flex: 1;
+  min-width: 0;
+}
+
+.three-note {
+  font-size: var(--fs-xs);
+  color: var(--ink-2);
+}
+
+.three-assets {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.three-asset {
+  position: relative;
+}
+
+.three-asset__tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  width: 100%;
+  aspect-ratio: 1;
+  padding: 4px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--ink-3);
+  cursor: pointer;
+}
+
+.three-asset__tile:hover,
+.three-asset__tile:focus-visible {
+  border-color: var(--ink-3);
+  color: var(--ink-2);
+}
+
+.three-asset__tile img {
+  width: 100%;
+  min-height: 0;
+  flex: 1;
+  object-fit: contain;
+}
+
+.three-asset__name {
+  font-size: var(--fs-xs);
+  line-height: 1.2;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.three-asset__delete {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  opacity: 0;
+}
+
+.three-asset:hover .three-asset__delete,
+.three-asset__delete:focus-visible {
+  opacity: 1;
+}
+
+/* 3D paint layers */
+.three-paint {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.three-paint__layers {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.three-paint__layers .three-row {
+  cursor: pointer;
+}
+
+.three-paint__kind {
+  flex: none;
+  font-size: var(--fs-xs);
+  color: var(--ink-3);
+}
+
+.three-paint__layer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border-radius: var(--r-sm);
+  box-shadow: inset 0 0 0 1px var(--line-soft);
+}
+
+.three-uv {
+  width: 100%;
+  aspect-ratio: 1;
+  border-radius: var(--r-sm);
+  image-rendering: auto;
+}
+
+/* Constraints */
+.three-constraint {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+}
+
+.three-constraint[data-off='true'] {
+  opacity: 0.55;
+}
+
+.three-constraint__head {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.three-constraint__name {
+  flex: 1;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.three-constraint__check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.three-shapekey {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.three-shapekey > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+
+.three-rig__head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.three-rig__head .three-section__title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.three-rig__count {
+  font-size: var(--fs-xs);
+  color: var(--ink-3);
+  margin-right: 2px;
+}
+
+/* ── Material node editor ─────────────────────────────────────────────── */
+
+.nodes {
+  position: fixed;
+  left: var(--rail-w);
+  right: var(--dock-w);
+  bottom: var(--status-h);
+  height: min(46vh, 460px);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  background: var(--ground);
+  border-top: 1px solid var(--line);
+  box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.35);
+}
+
+.nodes__bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 40px;
+  padding: 0 8px 0 12px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+  font-size: var(--fs-sm);
+}
+
+.nodes__for {
+  color: var(--ink-2);
+}
+
+.nodes__hint {
+  margin-left: auto;
+  color: var(--ink-3);
+  font-size: var(--fs-xs);
+}
+
+.nodes__note {
+  color: var(--danger);
+  font-size: var(--fs-xs);
+}
+
+.nodes__add {
+  position: relative;
+}
+
+.nodes__menu {
+  position: absolute;
+  top: 34px;
+  left: 0;
+  z-index: 2;
+  display: flex;
+  gap: 4px;
+  padding: 8px;
+  border-radius: var(--r-md);
+  background: var(--panel-2);
+  box-shadow: var(--popover-shadow);
+}
+
+.nodes__menu-group {
+  display: flex;
+  flex-direction: column;
+  min-width: 116px;
+}
+
+.nodes__menu-group > span {
+  padding: 2px 8px 6px;
+  color: var(--ink-3);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+}
+
+.nodes__menu-group > button {
+  padding: 5px 8px;
+  border-radius: var(--r-xs);
+  text-align: left;
+}
+
+.nodes__menu-group > button:hover {
+  background: var(--hover);
+}
+
+.nodes__area {
+  position: relative;
+  flex: 1;
+  overflow: hidden;
+  cursor: grab;
+  background-color: var(--ground);
+  background-image: radial-gradient(var(--line-soft) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+
+.nodes__wires,
+.nodes__layer {
+  position: absolute;
+  inset: 0;
+  overflow: visible;
+}
+
+.nodes__wires {
+  width: 100%;
+  height: 100%;
+  /* Empty space passes clicks to the background; the wires themselves take double-clicks (a reroute). */
+  pointer-events: none;
+}
+
+.nodes__wires .nodes__wire {
+  pointer-events: visibleStroke;
+}
+
+.nodes__layer {
+  pointer-events: none;
+}
+
+.nodes__wire {
+  fill: none;
+  stroke: var(--ink-3);
+  stroke-width: 2;
+}
+
+.nodes__wire--color {
+  stroke: #c9b36a;
+}
+
+.nodes__wire--live {
+  stroke: var(--ink);
+  stroke-dasharray: 5 4;
+}
+
+.nodes__node {
+  position: absolute;
+  pointer-events: auto;
+  cursor: default;
+  border-radius: var(--r-md);
+  background: var(--panel-2);
+  box-shadow: 0 0 0 1px var(--line), 0 6px 16px rgba(0, 0, 0, 0.3);
+  font-size: var(--fs-xs);
+}
+
+.nodes__node.is-selected {
+  box-shadow: 0 0 0 1px var(--ink-2), 0 6px 16px rgba(0, 0, 0, 0.3);
+}
+
+.nodes__head {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 8px 0 10px;
+  border-radius: var(--r-md) var(--r-md) 0 0;
+  background: var(--raised);
+  cursor: grab;
+  font-weight: 600;
+  user-select: none;
+}
+
+/* A quiet band of colour by kind, so groups read at a glance. */
+.nodes__node--texture .nodes__head { box-shadow: inset 3px 0 0 #7d8f6a; }
+.nodes__node--colour .nodes__head { box-shadow: inset 3px 0 0 #c9b36a; }
+.nodes__node--maths .nodes__head { box-shadow: inset 3px 0 0 #6f86a6; }
+.nodes__node--input .nodes__head { box-shadow: inset 3px 0 0 #8a8a8a; }
+.nodes__node--output .nodes__head { box-shadow: inset 3px 0 0 #b07a67; }
+.nodes__node--layout .nodes__head { box-shadow: inset 3px 0 0 #8c8296; }
+
+.nodes__title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nodes__remove,
+.nodes__menu-group > button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+.nodes__remove {
+  padding: 0;
+  margin-left: auto;
+  margin-right: 10px;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: var(--r-xs);
+  color: var(--ink-3);
+}
+
+.nodes__remove:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.nodes__body {
+  display: flex;
+  flex-direction: column;
+  padding: 6px 0 8px;
+}
+
+.nodes__row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 10px;
+}
+
+.nodes__row > span:first-child:not(.nodes__socket) {
+  flex: 1;
+  color: var(--ink-2);
+}
+
+.nodes__row input[type='text'],
+.nodes__row select {
+  width: 70px;
+  height: 18px;
+  padding: 0 4px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-xs);
+  background: var(--ground);
+  color: var(--ink);
+  font: inherit;
+}
+
+.nodes__row input[type='color'] {
+  width: 22px;
+  height: 14px;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+
+.nodes__row input[type='color']::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+
+.nodes__row input[type='color']::-webkit-color-swatch {
+  border: 0;
+  border-radius: 2px;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.45);
+}
+
+.nodes__row--input {
+  padding-left: 14px;
+}
+
+.nodes__row--stops {
+  gap: 3px;
+}
+
+.nodes__ramp {
+  flex: 1;
+  height: 12px;
+  border-radius: 2px;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.4);
+}
+
+.nodes__scrub {
+  cursor: ew-resize;
+}
+
+.nodes__socket {
+  position: absolute;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--panel-2);
+  box-shadow: 0 0 0 2px var(--ink-3);
+  cursor: crosshair;
+}
+
+.nodes__socket--color {
+  box-shadow: 0 0 0 2px #c9b36a;
+}
+
+.nodes__socket--out {
+  right: -6px;
+  top: 7px;
+}
+
+.nodes__socket--in {
+  left: -6px;
+  top: 5px;
+}
+
+.nodes__socket.is-linked {
+  background: var(--ink-2);
+}
+
+.nodes__socket--color.is-linked {
+  background: #c9b36a;
+}
+
+.nodes__preview {
+  align-self: center;
+  width: 56px;
+  height: 56px;
+  margin-top: 6px;
+  border-radius: var(--r-xs);
+  box-shadow: 0 0 0 1px var(--line);
+  image-rendering: auto;
+}
+
+.nodes__pick {
+  flex: 1;
+  height: 20px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-xs);
+  background: var(--raised);
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+}
+
+.nodes__pick:hover {
+  background: var(--hover);
+}
+
+.nodes__pick:disabled {
+  color: var(--ink-3);
+  cursor: default;
+}
+
+.nodes__menu-group > button:disabled {
+  color: var(--ink-3);
+  background: transparent;
+  cursor: default;
+}
+
+/* Frames: a quiet box behind their nodes; only the label takes the pointer. */
+.nodes__layer--frames {
+  pointer-events: none;
+}
+
+.nodes__frame {
+  position: absolute;
+  pointer-events: none;
+  border-radius: var(--r-md);
+  background: rgba(255, 255, 255, 0.025);
+  box-shadow: inset 0 0 0 1px var(--line-soft);
+}
+
+.nodes__frame.is-selected {
+  box-shadow: inset 0 0 0 1px var(--ink-3);
+}
+
+.nodes__frame-label {
+  pointer-events: auto;
+  height: 24px;
+  padding: 0 10px;
+  line-height: 24px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-2);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  cursor: grab;
+  user-select: none;
+}
+
+.nodes__frame-label--edit {
+  display: block;
+  width: calc(100% - 12px);
+  height: 20px;
+  margin: 2px 6px;
+  padding: 0 4px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-xs);
+  background: var(--ground);
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--fs-xs);
+  cursor: text;
+}
+
+/* A reroute: a dot with a socket either side. */
+.nodes__dot {
+  position: absolute;
+  pointer-events: auto;
+  border-radius: 50%;
+  background: var(--panel-2);
+  box-shadow: 0 0 0 1px var(--line), 0 2px 6px rgba(0, 0, 0, 0.3);
+  cursor: grab;
+}
+
+.nodes__dot.is-selected {
+  box-shadow: 0 0 0 1px var(--ink-2), 0 2px 6px rgba(0, 0, 0, 0.3);
+}
+
+.nodes__dot .nodes__socket--in {
+  left: -5.5px;
+  top: 2.5px;
+}
+
+.nodes__dot .nodes__socket--out {
+  right: -5.5px;
+  top: 2.5px;
+}
+
+.nodes__box {
+  position: absolute;
+  pointer-events: none;
+  border: 1px solid var(--ink-3);
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.nodes__zoom {
+  position: absolute;
+  right: 10px;
+  bottom: 6px;
+  pointer-events: none;
+  color: var(--ink-3);
+  font-size: var(--fs-xs);
+}
+
+.nodes__crumbs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.nodes__crumb {
+  padding: 2px 6px;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  cursor: pointer;
+}
+
+.nodes__crumb:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.nodes__crumb::after {
+  content: '/';
+  margin-left: 8px;
+  color: var(--ink-3);
+}
+
+.nodes__group-name {
+  width: 120px;
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-xs);
+  background: var(--ground);
+  color: var(--ink);
+  font: inherit;
+}
+
+/* ── Character ────────────────────────────────────────────────────────── */
+
+.three-char__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.three-char__row > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+.three-char__name {
+  padding: 4px 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  color: var(--ink);
+  font-size: var(--fs-xs);
+}
+.three-char__name[aria-pressed='false'] {
+  color: var(--ink-3);
+  text-decoration: line-through;
+}
+.three-char__swatch {
+  width: 24px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: none;
+}
+
+.three-script {
+  width: 100%;
+  height: 220px;
+  min-height: 96px;
+  resize: vertical;
+  font-family: Consolas, 'Cascadia Mono', monospace;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre;
+  tab-size: 2;
+}
+
+/* ── Geometry node editor ────────────────────────────────────────────── */
+
+/* A colour by what a wire carries; the same on dots, wires and in the panel. */
+.geo-kind--geometry { --kind: #6fae8f; }
+.geo-kind--float { --kind: #a3a3a3; }
+.geo-kind--int { --kind: #7f9f62; }
+.geo-kind--bool { --kind: #bd8aa6; }
+.geo-kind--vector { --kind: #7b88c4; }
+.geo-kind--rotation { --kind: #a07fc0; }
+.geo-kind--color { --kind: #c9b36a; }
+.geo-kind--string { --kind: #74a6b8; }
+.geo-kind--object { --kind: #c08a5f; }
+
+.geo__grip {
+  position: absolute;
+  top: -4px;
+  left: 0;
+  right: 0;
+  height: 8px;
+  cursor: ns-resize;
+  z-index: 2;
+}
+
+.geo .nodes__area { min-height: 0; }
+.geo .nodes__hint { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+.geo .nodes__note { flex: 1; min-width: 0; }
+
+.geo-wire.nodes__wire { stroke: var(--kind); opacity: 0.62; }
+.geo-wire.is-near { opacity: 1; stroke-width: 2.5; }
+.geo-wire.geo-kind--geometry { stroke-width: 2.5; }
+
+.geo-node .nodes__head { height: 24px; gap: 6px; padding-right: 6px; }
+.geo-node--geometry .nodes__head { box-shadow: inset 3px 0 0 #5f967b; }
+.geo-node--shape .nodes__head { box-shadow: inset 3px 0 0 #7d8f6a; }
+.geo-node--maths .nodes__head { box-shadow: inset 3px 0 0 #6f86a6; }
+.geo-node--input .nodes__head { box-shadow: inset 3px 0 0 #8a8a8a; }
+.geo-node--texture .nodes__head { box-shadow: inset 3px 0 0 #a5805c; }
+.geo-node--colour .nodes__head { box-shadow: inset 3px 0 0 #c9b36a; }
+.geo-node--output .nodes__head { box-shadow: inset 3px 0 0 #b07a67; }
+.geo-node--group .nodes__head { box-shadow: inset 3px 0 0 #8c8296; }
+.geo-node .nodes__title { flex: 1; min-width: 0; }
+.geo-node.is-selected { z-index: 1; }
+.geo-node.is-off { opacity: 0.45; }
+.geo-node.is-shown { box-shadow: 0 0 0 1px #6fae8f, 0 6px 16px rgba(0, 0, 0, 0.3); }
+.geo-node.is-error { box-shadow: 0 0 0 1px var(--danger), 0 6px 16px rgba(0, 0, 0, 0.3); }
+.geo-node.is-warn .nodes__title { color: #d2b06a; }
+.geo-node.is-error .nodes__title { color: var(--danger); }
+
+.geo-node__ms { color: var(--ink-3); font-weight: 400; font-variant-numeric: tabular-nums; }
+.geo-node__eye {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--ink-3);
+  opacity: 0;
+}
+.geo-node:hover .geo-node__eye,
+.geo-node.is-selected .geo-node__eye,
+.geo-node__eye:focus-visible,
+.geo-node__eye[aria-pressed='true'] { opacity: 1; }
+.geo-node__eye:hover { background: var(--hover); color: var(--ink); }
+.geo-node__eye[aria-pressed='true'] { color: #8fc9ac; }
+.geo-node__name { flex: 1; min-width: 0; height: 18px; padding: 0 4px; border: 1px solid var(--line); border-radius: var(--r-xs); background: var(--ground); color: var(--ink); font: inherit; }
+.geo-node__open { height: 18px; padding: 0 8px; border: 1px solid var(--line-soft); border-radius: var(--r-xs); background: var(--raised); color: var(--ink); font: inherit; }
+.geo-node__open:hover { background: var(--hover); }
+.geo-node__open:disabled { opacity: 0.5; }
+
+.geo-node__body { padding: 4px 0; }
+.geo-row { padding: 0 8px 0 12px; }
+.geo-row--out { justify-content: flex-end; padding: 0 12px 0 8px; }
+.geo-row--tall { padding: 3px 12px; box-sizing: border-box; }
+.nodes__row.geo-row > .geo-row__label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); }
+.nodes__row.geo-row--out > .geo-row__label { flex: none; }
+.geo-row__label i { color: var(--ink-3); font-style: normal; }
+.geo-row--new { opacity: 0.55; }
+
+.geo-socket { box-shadow: 0 0 0 2px var(--kind, var(--ink-3)); }
+.geo-socket--in { left: -6px; top: 5px; }
+.geo-socket--out { right: -6px; top: 5px; }
+/* A square on its corner may differ from place to place; a long one takes many wires. */
+.geo-socket.is-field { border-radius: 2px; transform: rotate(45deg) scale(0.86); }
+.geo-socket.is-multi { height: 17px; top: 2px; border-radius: 6px; }
+.geo-socket.is-linked { background: var(--kind, var(--ink-2)); }
+.geo-socket--new { box-shadow: 0 0 0 1.5px var(--ink-3); background: transparent; }
+.geo-socket:hover { filter: brightness(1.25); }
+
+.geo-num,
+.geo-text,
+.geo-pick {
+  height: 18px;
+  min-width: 0;
+  padding: 0 4px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-xs);
+  background: var(--ground);
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--fs-xs);
+  box-sizing: border-box;
+}
+.nodes__row .geo-num,
+.geo-num { width: 62px; font-variant-numeric: tabular-nums; }
+.nodes__row .geo-text,
+.geo-text { flex: 1; width: 84px; }
+.nodes__row select.geo-pick,
+.geo-pick { flex: 1; width: 100%; }
+.nodes__row .geo-row__label + select.geo-pick { flex: none; width: 104px; }
+.geo-check { margin: 0; accent-color: var(--ink-2); }
+.geo-color { flex: none; width: 34px; height: 16px; padding: 0; border: 0; background: none; cursor: pointer; }
+.geo-color::-webkit-color-swatch-wrapper { padding: 0; }
+.geo-color::-webkit-color-swatch { border: 0; border-radius: 2px; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.45); }
+
+.geo-vec { display: flex; gap: 3px; }
+.geo-vec__one { position: relative; display: block; }
+.geo-vec__axis { position: absolute; left: 0; top: 0; bottom: 0; width: 11px; display: grid; place-items: center; color: var(--ink-3); font-size: 9px; cursor: ew-resize; }
+.nodes__row .geo-vec .geo-num,
+.geo-vec .geo-num { width: 40px; padding: 0 2px 0 11px; }
+
+.geo-stops { position: relative; height: 38px; }
+.geo-stops__bar { height: 14px; border-radius: 2px; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.4); cursor: copy; }
+.geo-stops__mark { position: absolute; top: 17px; width: 14px; margin-left: -7px; cursor: ew-resize; }
+.geo-stops__mark .geo-color,
+.nodes__row .geo-stops__mark .geo-color { width: 14px; height: 16px; }
+.geo-curve { display: block; width: 100%; height: 90px; border-radius: var(--r-xs); background: var(--ground); box-shadow: inset 0 0 0 1px var(--line-soft); cursor: copy; }
+.geo-curve__grid { stroke: var(--line-soft); stroke-width: 0.6; fill: none; }
+.geo-curve__line { stroke: var(--ink-2); stroke-width: 1.6; fill: none; vector-effect: non-scaling-stroke; }
+.geo-curve__dot { fill: var(--ink); cursor: grab; }
+
+.geo-add {
+  position: absolute;
+  z-index: 5;
+  width: 260px;
+  max-height: min(360px, calc(100% - 8px));
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--r-md);
+  background: var(--panel-2);
+  box-shadow: 0 0 0 1px var(--line), 0 10px 28px rgba(0, 0, 0, 0.4);
+  font-size: var(--fs-xs);
+  cursor: default;
+}
+.geo-add__find { height: 28px; margin: 6px; padding: 0 8px; border: 1px solid var(--line-soft); border-radius: var(--r-xs); background: var(--ground); color: var(--ink); font: inherit; }
+.geo-add__list { flex: 1; min-height: 0; overflow-y: auto; padding: 0 6px 6px; }
+.geo-add__group { display: block; padding: 8px 6px 3px; color: var(--ink-3); }
+.geo-add__list button { display: block; width: 100%; padding: 4px 6px; border: 0; border-radius: var(--r-xs); background: transparent; color: var(--ink); font: inherit; text-align: left; }
+.geo-add__list button[aria-selected='true'] { background: var(--hover); }
+.geo-add__note,
+.geo-add__none { margin: 0; padding: 6px 12px 8px; color: var(--ink-3); line-height: 1.4; }
+.geo-add__note { border-top: 1px solid var(--line-soft); min-height: 30px; }
+
+.geo-ports { position: absolute; top: 0; right: 0; bottom: 0; width: 262px; overflow-y: auto; padding: 8px 10px; background: var(--panel); border-left: 1px solid var(--line); font-size: var(--fs-xs); cursor: default; }
+.geo-ports__head { display: flex; align-items: center; justify-content: space-between; padding: 4px 0; color: var(--ink-2); }
+.geo-port { display: flex; flex-direction: column; gap: 4px; margin-bottom: 6px; padding: 6px; border: 1px solid var(--line-soft); border-radius: 6px; }
+.geo-port__row { display: flex; align-items: center; gap: 4px; }
+.geo-port__row .geo-pick { flex: 1; width: 80px; }
+.geo-port__row--range { color: var(--ink-3); }
+
+.geo__foot { display: flex; align-items: center; gap: 12px; height: 24px; padding: 0 12px; border-top: 1px solid var(--line-soft); color: var(--ink-3); font-size: var(--fs-xs); }
+.geo__told { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.geo__told b { color: var(--ink-2); font-weight: 600; }
+.geo__told em { color: #d2b06a; font-style: normal; }
+.geo__eye::after { content: none; }
+.geo__zoom { font-variant-numeric: tabular-nums; }
+
+.geo-step { display: flex; flex-direction: column; gap: 6px; }
+.geo-step__note { margin: 0; color: var(--ink-3); font-size: 11px; line-height: 1.4; }
+.geo-step__row { display: flex; flex-wrap: wrap; gap: 6px; }
+.geo-step__field { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--fs-xs); color: var(--ink-2); }
+.geo-step__field .geo-pick { flex: none; width: 140px; }

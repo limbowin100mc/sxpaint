@@ -16,8 +16,12 @@ const require = createRequire(join(root, 'package.json'))
 const WebSocket = require('ws')
 
 const testDir = join(root, '.test')
-export const buildDir = join(testDir, 'build')
-export const homeDir = join(testDir, 'home')
+/** SXPAINT_TEST_OUT: a build of its own, so two people working on the source don't overwrite each other's. */
+const out = process.env.SXPAINT_TEST_OUT ?? ''
+export const buildDir = join(testDir, `build${out}`)
+/** Parts of the suite run side by side, each with a home of its own (SXPAINT_TEST_PART). */
+const part = process.env.SXPAINT_TEST_PART ?? ''
+export const homeDir = join(testDir, `home${part}`)
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
@@ -27,9 +31,12 @@ export function buildApp() {
   const res = spawnSync(`npx electron-vite build --outDir "${buildDir}"`, { cwd: root, stdio: 'inherit', shell: true })
   if (res.status !== 0) throw new Error('electron-vite build failed')
   buildMcp()
+  // The native core goes beside the build's main/ folder, where the app looks for it.
+  const nat = spawnSync(process.execPath, [join(root, 'scripts', 'build-native.mjs'), '--out', join(buildDir, 'native')], { cwd: root, stdio: 'inherit' })
+  if (nat.status !== 0) throw new Error('native core build failed')
 }
 
-export const mcpPath = join(testDir, 'mcp', 'server.js')
+export const mcpPath = join(testDir, `mcp${out}`, 'server.js')
 
 /** Bundles the MCP server into .test/mcp, as scripts/build-mcp.mjs does for out/mcp. */
 export function buildMcp() {
@@ -117,9 +124,17 @@ process.env.NODE_PATH = path.join(process.env.SXPAINT_TEST_ROOT, 'node_modules')
 require('module')._initPaths()
 const { app } = require('electron')
 app.setPath('userData', path.join(home, 'userData'))
+// Tests that click and drag reach the page through the DevTools protocol.
+if (process.env.SXPAINT_TEST_CDP) app.commandLine.appendSwitch('remote-debugging-port', process.env.SXPAINT_TEST_CDP)
 app.on('browser-window-created', (_e, win) => {
+  // Marks the page as the test copy (it then shows tests where the document sits).
+  win.webContents.setUserAgent(win.webContents.getUserAgent() + ' sxpaint-e2e')
   // Keep timers at full speed when the window is behind others.
   win.webContents.setBackgroundThrottling(false)
+  // The PC stays usable while tests run: the window takes neither the real mouse
+  // (tests send their own through DevTools) nor the keyboard from what is in front.
+  win.setIgnoreMouseEvents(true)
+  win.show = () => win.showInactive()
   // Renderer warnings and errors go to the test output.
   win.webContents.on('console-message', (e) => {
     const level = e.level ?? ''
@@ -166,6 +181,73 @@ export class App {
     })
   }
 
+  /** The page, over the DevTools protocol (launchApp({ input: true })). */
+  async page() {
+    if (this._page) return this._page
+    if (!this.cdpPort) throw new Error('Launch with { input: true } to send pointer input.')
+    const list = await (await fetch(`http://127.0.0.1:${this.cdpPort}/json/list`)).json()
+    const target = list.find((t) => t.type === 'page')
+    const ws = await new Promise((res, rej) => {
+      const s = new WebSocket(target.webSocketDebuggerUrl)
+      s.once('open', () => res(s))
+      s.once('error', rej)
+    })
+    let seq = 0
+    const waiting = new Map()
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(String(raw))
+      const w = waiting.get(msg.id)
+      if (!w) return
+      waiting.delete(msg.id)
+      if (msg.error) w.reject(new Error(msg.error.message))
+      else w.resolve(msg.result)
+    })
+    const send = (method, params = {}) =>
+      new Promise((resolve, reject) => {
+        const id = ++seq
+        waiting.set(id, { resolve, reject })
+        ws.send(JSON.stringify({ id, method, params }))
+      })
+    const evaluate = async (expression) => {
+      const r = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true })
+      if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text)
+      return r.result.value
+    }
+    /** Where a document point is in the window, in CSS pixels. */
+    const at = async (x, y) =>
+      evaluate(`(() => { const t = window.__sxpaintTest, r = document.querySelector('.stage__canvas').getBoundingClientRect(), s = t.editor.docToScreen(${x}, ${y}); return { x: r.left + s.x, y: r.top + s.y } })()`)
+    const MODS = { alt: 1, ctrl: 2, meta: 4, shift: 8 }
+    /** A real drag through document points: press, move, release. `button` is left or right. */
+    const drag = async (points, { button = 'left', modifiers = [], stepMs = 16, screen = false } = {}) => {
+      const mods = modifiers.reduce((m, k) => m | MODS[k], 0)
+      const buttons = button === 'right' ? 2 : 1
+      const ps = []
+      for (const [x, y] of points) ps.push(screen ? { x, y } : await at(x, y))
+      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: ps[0].x, y: ps[0].y, modifiers: mods })
+      await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: ps[0].x, y: ps[0].y, button, buttons, clickCount: 1, modifiers: mods })
+      for (const p of ps.slice(1)) {
+        await sleep(stepMs)
+        await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y, button, buttons, modifiers: mods })
+      }
+      const last = ps[ps.length - 1]
+      await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: last.x, y: last.y, button, buttons: 0, clickCount: 1, modifiers: mods })
+      await sleep(50)
+    }
+    const click = (x, y, opts) => drag([[x, y]], opts)
+    /** The middle of the first element matching a CSS selector, in window pixels. */
+    const centreOf = (selector) =>
+      evaluate(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return null; const r = el.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 } })()`)
+    const key = async (key, { code, modifiers = [] } = {}) => {
+      const mods = modifiers.reduce((m, k) => m | MODS[k], 0)
+      const c = code ?? (key.length === 1 ? `Key${key.toUpperCase()}` : key)
+      await send('Input.dispatchKeyEvent', { type: 'keyDown', key, code: c, modifiers: mods, ...(key.length === 1 && !mods ? { text: key } : {}) })
+      await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code: c, modifiers: mods })
+      await sleep(30)
+    }
+    this._page = { send, evaluate, at, drag, click, key, centreOf, close: () => ws.close() }
+    return this._page
+  }
+
   /** Waits for the welcome that answers our hello. */
   async waitWelcome(ms = 5000) {
     const end = Date.now() + ms
@@ -175,6 +257,7 @@ export class App {
 
   async close() {
     for (const [, p] of this.pending) clearTimeout(p.timer)
+    this._page?.close()
     try {
       this.ws.close()
     } catch {
@@ -190,11 +273,28 @@ export class App {
   }
 }
 
-/** Starts the test build and connects to its bridge. */
-export async function launchApp({ timeoutMs = 60_000 } = {}) {
+/** A free local port. */
+function freePort() {
+  const net = require('net')
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer()
+    srv.once('error', reject)
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address()
+      srv.close(() => resolve(port))
+    })
+  })
+}
+
+/**
+ * Starts the test build and connects to its bridge. `keepHome` keeps the last
+ * launch's home folder, with its settings and shader cache: a second start, as a user has it.
+ */
+export async function launchApp({ timeoutMs = 60_000, input = false, keepHome = false } = {}) {
   if (!existsSync(join(buildDir, 'main', 'index.js'))) throw new Error('No test build. Run without --no-build first.')
-  freshHome()
-  const appDir = join(testDir, 'app')
+  if (keepHome) rmSync(join(homeDir, '.sxpaint', 'bridge.json'), { force: true }) // The closed app's address.
+  else freshHome()
+  const appDir = join(testDir, `app${part}`)
   mkdirSync(appDir, { recursive: true })
   writeFileSync(join(appDir, 'wrapper.cjs'), WRAPPER)
   // app.getVersion() and the app name come from this file.
@@ -203,6 +303,8 @@ export async function launchApp({ timeoutMs = 60_000 } = {}) {
   const env = { ...process.env, SXPAINT_TEST_HOME: homeDir, SXPAINT_TEST_ROOT: root, SXPAINT_TEST_BUILD: buildDir }
   // Hosts built on Electron set this, and Electron would then run as plain Node.
   delete env.ELECTRON_RUN_AS_NODE
+  const cdpPort = input ? await freePort() : 0
+  if (cdpPort) env.SXPAINT_TEST_CDP = String(cdpPort)
   const child = spawn(electronPath(), [appDir], { env, stdio: ['ignore', 'pipe', 'pipe'] })
   let output = ''
   child.stdout.on('data', (d) => {
@@ -224,6 +326,7 @@ export async function launchApp({ timeoutMs = 60_000 } = {}) {
           s.once('error', rej)
         })
         const app = new App(child, ws)
+        app.cdpPort = cdpPort
         ws.send(JSON.stringify({ type: 'hello', client: 'sxpaint e2e tests' }))
         // The renderer answers once it has loaded.
         while (Date.now() < end) {

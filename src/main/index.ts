@@ -6,6 +6,9 @@ import type { AppInfo, FileFilter, OpenedFile, TitleBarColors } from '../shared/
 import { startBridge, getBridgeStatus, getBridgePort } from './bridge'
 import { registerSegmentIpc } from './segment/host'
 import { fetchGoogleFont, fetchGoogleFontOutline } from './fonts'
+import { registerModelIpc } from './models'
+import { registerNativeIpc } from './native'
+import { registerPowerIpc } from './power'
 
 const TITLE_BAR_HEIGHT = 40
 const isDev = !!process.env['ELECTRON_RENDERER_URL']
@@ -16,7 +19,7 @@ let forceClose = false
 let pendingOpenPath: string | null = findPathArg(process.argv)
 
 function findPathArg(argv: string[]): string | null {
-  const exts = ['.png', '.jpg', '.jpeg', '.bmp', '.gif', '.webp', '.sxp', '.svg']
+  const exts = ['.png', '.jpg', '.jpeg', '.bmp', '.gif', '.webp', '.sxp', '.svg', '.glb', '.gltf', '.obj', '.stl', '.ply', '.fbx', '.3mf', '.usdz']
   for (const arg of argv.slice(1)) {
     if (arg.startsWith('-')) continue
     const lower = arg.toLowerCase()
@@ -50,6 +53,23 @@ async function addRecent(path: string): Promise<string[]> {
   await mkdir(app.getPath('userData'), { recursive: true })
   await writeFile(recentPath(), JSON.stringify(list))
   return list
+}
+
+const materialsPath = (): string => join(app.getPath('userData'), 'materials.json')
+
+async function getMaterials(): Promise<Record<string, unknown>> {
+  try {
+    const data = JSON.parse(await readFile(materialsPath(), 'utf8')) as unknown
+    return data && typeof data === 'object' && !Array.isArray(data) ? (data as Record<string, unknown>) : {}
+  } catch {
+    return {}
+  }
+}
+
+async function setMaterials(list: Record<string, unknown>): Promise<void> {
+  if (!list || typeof list !== 'object' || Array.isArray(list)) throw new Error('Materials must be an object keyed by name.')
+  await mkdir(app.getPath('userData'), { recursive: true })
+  await writeFile(materialsPath(), JSON.stringify(list, null, 1))
 }
 
 function createWindow(): void {
@@ -230,6 +250,11 @@ function registerIpc(): void {
     mainWindow?.close()
   })
 
+  registerModelIpc()
+  registerNativeIpc()
+  registerPowerIpc(() => mainWindow)
+  ipcMain.handle('materials:get', () => getMaterials())
+  ipcMain.handle('materials:set', (_e, list: Record<string, unknown>) => setMaterials(list))
   ipcMain.handle('recent:get', () => getRecent())
   ipcMain.handle('recent:add', (_e, path: string) => addRecent(path))
 
@@ -269,6 +294,9 @@ if (!gotLock) {
     if (mainWindow) mainWindow.webContents.send('app:open-path', path)
     else pendingOpenPath = path
   })
+
+  // After a graphics driver reset Chromium keeps a page from using the card again; sxpaint rebuilds and carries on.
+  app.disableDomainBlockingFor3DAPIs()
 
   void app.whenReady().then(() => {
     registerIpc()

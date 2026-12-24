@@ -6,6 +6,11 @@ import { ArrowDown, ArrowUp, Eye, EyeOff, Trash2 } from 'lucide-react'
 import { ui } from '../state/store'
 import { IconButton, Select, Slider } from '../ui/kit'
 import { MODIFIER_KINDS, addModifier, removeModifier, updateModifier, type ModifierSpec } from './modeling'
+import { GraphStep } from './geo/GraphStep'
+import { graphSteps } from './geo/edit'
+import { LIBRARY } from './geo/library'
+import { openGeoEditor } from './geo/open'
+import { getGraph } from './geo/store'
 import type { SceneLayer } from './scene-layer'
 import { useThreeTool } from './state'
 import type { Axis, BooleanOp, ModifierData, ModifierKind, ObjectData } from './types'
@@ -31,14 +36,17 @@ interface Edit {
 
 function labelOf(scene: SceneLayer, m: ModifierData): string {
   const base = MODIFIER_KINDS.find((k) => k.id === m.kind)?.label ?? m.kind
-  if (m.kind !== 'boolean') return base
+  if (m.kind === 'nodes') return getGraph(m.graph)?.name ?? base
+  if (m.kind !== 'boolean' && m.kind !== 'scatter') return base
   const other = m.object ? (scene.getObject(m.object)?.name ?? scene.getGroup(m.object)?.name ?? 'missing') : 'nothing'
+  if (m.kind === 'scatter') return `Scatter on ${other}`
   return `${OPS.find((o) => o.value === (m.operation ?? 'difference'))!.label}: ${other}`
 }
 
 export function ModifierStack({ scene, object, edit }: { scene: SceneLayer; object: ObjectData; edit: Edit }): ReactNode {
   const list = object.modifiers ?? []
-  const issues = scene.modifierIssues(object.id)
+  // What stands in the way of raised detail is said beside its own controls (MaterialSection).
+  const issues = scene.modifierIssues(object.id).filter((t) => !/^Raised detail/.test(t))
   const others = [
     ...scene.objects.filter((o) => o.id !== object.id).map((o) => ({ value: o.id, label: o.name })),
     ...scene.groups.filter((g) => !scene.descendants(g.id).includes(object.id)).map((g) => ({ value: g.id, label: `${g.name} (group)` }))
@@ -53,17 +61,24 @@ export function ModifierStack({ scene, object, edit }: { scene: SceneLayer; obje
   }
   const add = (choice: string): void => {
     if (!choice) return
-    const spec: ModifierSpec = choice === 'coin-edge' ? { recipe: 'coin-edge' } : { kind: choice as ModifierKind }
-    if (choice === 'boolean') {
-      // The newest other object is usually the cutter just made.
-      const last = [...scene.objects].reverse().find((o) => o.id !== object.id)
-      if (!last) {
-        ui().toast('Add the object to cut, join or overlap with first, then add the boolean.', 'info')
+    const ready = choice.startsWith('ready:') ? choice.slice(6) : null
+    const spec: ModifierSpec = choice === 'coin-edge' ? { recipe: 'coin-edge' } : ready ? { kind: 'nodes', ready } : { kind: choice as ModifierKind }
+    if (choice === 'boolean' || choice === 'scatter') {
+      // Boolean: the newest other object is usually the cutter just made. Scatter: the biggest one is usually the ground.
+      const rest = scene.objects.filter((o) => o.id !== object.id)
+      const pick = choice === 'boolean' ? rest[rest.length - 1] : [...rest].sort((a, b) => b.size.w * b.size.d - a.size.w * a.size.d)[0]
+      if (!pick) {
+        ui().toast(choice === 'boolean' ? 'Add the object to cut, join or overlap with first, then add the boolean.' : 'Add the surface to scatter on first, then add the scatter to the object to copy.', 'info')
         return
       }
-      spec.object = last.id
+      spec.object = pick.id
     }
     addModifier(scene, object, spec)
+      .then(() => {
+        // An empty graph is for making in the editor; a ready one starts with its sliders.
+        const made = choice === 'nodes' && scene.getObject(object.id)
+        if (made) openGeoEditor(object.id, graphSteps(made).at(-1)!.id)
+      })
       .catch((err) => ui().toast((err as Error).message, 'error'))
       .finally(() => useThreeTool.getState().bump())
   }
@@ -84,6 +99,7 @@ export function ModifierStack({ scene, object, edit }: { scene: SceneLayer; obje
           options={[
             { value: '', label: 'Add…' },
             ...MODIFIER_KINDS.map((k) => ({ value: k.id, label: k.label })),
+            ...LIBRARY.filter((r) => r.on).map((r) => ({ value: `ready:${r.id}`, label: `${r.label} (nodes)` })),
             ...(ROUND.includes(object.shape) ? [{ value: 'coin-edge', label: 'Coin edge (recipe)' }] : [])
           ]}
         />
@@ -110,6 +126,7 @@ export function ModifierStack({ scene, object, edit }: { scene: SceneLayer; obje
               <Trash2 size={13} />
             </IconButton>
           </div>
+          {m.kind === 'nodes' && <GraphStep scene={scene} object={object} step={m} />}
           {m.kind === 'boolean' && (
             <div className="three-mod__fields">
               <Select<BooleanOp>
@@ -127,6 +144,34 @@ export function ModifierStack({ scene, object, edit }: { scene: SceneLayer; obje
                 onChange={(id) => run(() => updateModifier(scene, object, m.id, { object: id }))}
               />
             </div>
+          )}
+          {m.kind === 'scatter' && (
+            <>
+              <div className="three-mod__fields">
+                <Select<string>
+                  label="Surface"
+                  small
+                  value={m.object ?? ''}
+                  options={m.object && !others.some((o) => o.value === m.object) ? [{ value: m.object, label: 'missing' }, ...others] : others}
+                  onChange={(id) => run(() => updateModifier(scene, object, m.id, { object: id }))}
+                />
+                <Select<string>
+                  label="Faces"
+                  small
+                  value={m.facing ?? 'all'}
+                  options={[
+                    { value: 'all', label: 'All faces' },
+                    { value: 'up', label: 'Only faces pointing up' }
+                  ]}
+                  onChange={(facing) => run(() => updateModifier(scene, object, m.id, { facing: facing as 'all' | 'up' }))}
+                />
+              </div>
+              <Slider block label="Copies" value={m.count ?? 60} min={1} max={2000} curve onChange={(count) => tune(m.id, { count })} onCommit={edit.commit} />
+              <Slider block label="Smallest" value={Math.round((m.scale?.[0] ?? 0.7) * 100)} min={10} max={300} unit="%" onChange={(v) => tune(m.id, { scale: [v / 100, Math.max(v / 100, m.scale?.[1] ?? 1.3)] })} onCommit={edit.commit} />
+              <Slider block label="Largest" value={Math.round((m.scale?.[1] ?? 1.3) * 100)} min={10} max={300} unit="%" onChange={(v) => tune(m.id, { scale: [Math.min(v / 100, m.scale?.[0] ?? 0.7), v / 100] })} onCommit={edit.commit} />
+              <Slider block label="Random turn" value={m.turn ?? 360} min={0} max={360} unit="°" onChange={(turn) => tune(m.id, { turn })} onCommit={edit.commit} />
+              <Slider block label="Seed" value={m.seed ?? 1} min={1} max={999} onChange={(seed) => tune(m.id, { seed })} onCommit={edit.commit} />
+            </>
           )}
           {m.kind === 'array' && (
             <>

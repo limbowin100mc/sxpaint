@@ -7,11 +7,13 @@ import { ChevronDown, ChevronRight, Eraser, Plus, Route, Sparkles, X } from 'luc
 import { editor } from '../engine/editor'
 import type { Layer } from '../engine/layer'
 import { useEditor } from '../hooks/useEditor'
+import { graphChannels } from '../three/channels'
 import { isSceneLayer } from '../three/scene-layer'
 import { useThreeTool } from '../three/state'
 import { IconButton, Popover, Select, Slider, Toggle, tooltip } from '../ui/kit'
 import { PanelToggle, usePanelCollapsed } from '../ui/kit/PanelToggle'
 import { easeLabel } from './easing'
+import { checkExpr } from './expr'
 import { EffectIcon, tipWith } from './icons'
 import {
   CAM_DEFS, CAM_PROPS, EFFECTS, OBJ_DEFS, OBJ_PROPS, PROPS, SCENE_DEFS, SCENE_PROPS, effectDef, effectParam, formatChannel,
@@ -62,8 +64,9 @@ function PropField({ layer, prop, label }: { layer: M.Owner; prop: string; label
   }
 
   const state = here ? 'key' : animated ? 'animated' : 'none'
+  const driven = !!(layer && M.driverOf(layer, prop))
   return (
-    <div className="mo-prop" data-state={state}>
+    <div className="mo-prop" data-state={state} data-driven={driven} title={driven ? `Driven by an expression: ${M.driverOf(layer, prop)}` : undefined}>
       <span className="mo-prop__label" {...tipWith<HTMLSpanElement>(`Drag to change ${def.label.toLowerCase()}`, scrub)}>
         {def.label}
       </span>
@@ -380,6 +383,10 @@ function ObjectFields({ layer }: { layer: Layer }): ReactNode {
           {OBJ_PROPS.map((p) => (
             <PropField key={p} layer={layer} prop={objKey(obj.id, p)} label={OBJ_DEFS[p].label} />
           ))}
+          {graphChannels(obj).length > 0 && <div className="mo-props__sub">Geometry nodes</div>}
+          {graphChannels(obj).map((c) => (
+            <PropField key={c.key} layer={layer} prop={c.key} label={c.label} />
+          ))}
           <PathFields layer={layer} objectId={obj.id} />
         </>
       ) : (
@@ -389,6 +396,82 @@ function ObjectFields({ layer }: { layer: Layer }): ReactNode {
       {SCENE_PROPS.map((p) => (
         <PropField key={p} layer={layer} prop={sceneKey(p)} label={SCENE_DEFS[p].label} />
       ))}
+    </>
+  )
+}
+
+/** Every channel of the layer a driver can drive, with its label. */
+function driverChannels(layer: Layer, objectId: string | null): { value: string; label: string }[] {
+  const out = PROPS.map((p) => ({ value: p.id as string, label: p.label }))
+  if (layer.kind === '3d') {
+    if (objectId) for (const p of OBJ_PROPS) out.push({ value: objKey(objectId, p), label: M.channelInfo(layer, objKey(objectId, p)).label })
+    const o = objectId && isSceneLayer(layer.scene) ? layer.scene.getObject(objectId) : null
+    if (o) for (const c of graphChannels(o)) out.push({ value: c.key, label: M.channelInfo(layer, c.key).label })
+    for (const p of SCENE_PROPS) out.push({ value: sceneKey(p), label: SCENE_DEFS[p].label })
+  }
+  return out
+}
+
+function DriverRow({ layer, channel, src }: { layer: Layer; channel: string; src: string }): ReactNode {
+  const [text, setText] = useState(src)
+  const error = text.trim() ? checkExpr(text) : null
+  const save = (): void => {
+    if (!text.trim()) M.setDriver(layer, channel, null)
+    else if (!error && text !== src) M.setDriver(layer, channel, text)
+  }
+  return (
+    <div className="mo-driver">
+      <div className="mo-driver__head">
+        <span className="mo-driver__name">{M.channelInfo(layer, channel).label}</span>
+        <IconButton small label="Remove this driver" onClick={() => M.setDriver(layer, channel, null)}>
+          <X size={13} />
+        </IconButton>
+      </div>
+      <input
+        className="mo-driver__expr"
+        aria-label={`Expression for ${M.channelInfo(layer, channel).label}`}
+        aria-invalid={!!error}
+        spellCheck={false}
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        onBlur={save}
+        onKeyDown={(e) => {
+          e.stopPropagation()
+          if (e.key === 'Enter') (e.target as HTMLInputElement).blur()
+          if (e.key === 'Escape') setText(src)
+        }}
+      />
+      {error && <span className="mo-driver__error">{error}</span>}
+    </div>
+  )
+}
+
+function DriverFields({ layer }: { layer: Layer }): ReactNode {
+  const selected = useThreeTool((s) => s.selectedId)
+  const drivers = layer.motion?.drivers ?? {}
+  const scene = isSceneLayer(layer.scene) ? layer.scene : null
+  const objectId = selected && scene?.getObject(selected) ? selected : null
+  const free = driverChannels(layer, objectId).filter((c) => !(c.value in drivers))
+  return (
+    <>
+      <p className="fx-hint">
+        A driver computes a value every frame. Use t (seconds), frame, value (the keyed value), beat and beat_phase, sin, noise,
+        wiggle(freq, amount), and ch('x') for another channel. Example: value + wiggle(2, 8)
+      </p>
+      {Object.entries(drivers).map(([k, src]) => (
+        <DriverRow key={`${k}:${src}`} layer={layer} channel={k} src={src} />
+      ))}
+      <Select
+        label="Add a driver"
+        small
+        value=""
+        options={[{ value: '', label: 'Add a driver…' }, ...free]}
+        onChange={(v) => {
+          if (!v) return
+          const seed = v.startsWith('scene:') || v.includes('rotation') ? 'value + t * 45' : 'value + sin(t * 2 * pi) * 10'
+          M.setDriver(layer, v, seed)
+        }}
+      />
     </>
   )
 }
@@ -443,6 +526,9 @@ export function MotionPanel(): ReactNode {
               <ObjectFields layer={layer} />
             </Group>
           )}
+          <Group id="drivers" title={m?.drivers ? `Drivers (${Object.keys(m.drivers).length})` : 'Drivers'}>
+            <DriverFields layer={layer} />
+          </Group>
           <Group id="path" title={m?.path ? 'Motion path (on)' : 'Motion path'}>
             <PathFields layer={layer} />
           </Group>

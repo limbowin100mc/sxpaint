@@ -67,7 +67,7 @@ export function ExportMotionDialog({ onClose }: { onClose: () => void }): ReactN
       title="Export animation"
       lede={`${duration.toFixed(2)} s at ${fps} fps, ${loop ? 'looping' : 'playing once'}.`}
       onClose={close}
-      footerNote={busy ? `${Math.round((progress ?? 0) * 100)}%` : video ? `Records in real time: about ${Math.ceil(seconds)} s.` : undefined}
+      footerNote={busy ? `${Math.round((progress ?? 0) * 100)}%` : undefined}
       footer={
         <>
           <button type="button" className="btn" onClick={close}>

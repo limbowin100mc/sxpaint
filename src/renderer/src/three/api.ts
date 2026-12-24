@@ -2,30 +2,49 @@
 // build scenes without the pointer). Every call is undoable; edits made while
 // the editor is in AI mode are tagged as AI in history automatically.
 
+import { sameTopology } from './shapekeys'
+import { CONSTRAINT_KINDS, needsTarget } from './constraints'
 import { GLTFExporter } from 'three/examples/jsm/exporters/GLTFExporter.js'
 import { parseColor, toHex } from '../engine/color'
 import { editor } from '../engine/editor'
-import { ui } from '../state/store'
 import { latheSize } from './build'
-import { ensureScene, makeDoodle, makeLathe, makePrimitive, makeSweep, naturalSize, objectName, sweepAnchor, sweepPosition, sweepShape } from './objects'
+import { ensureScene, makeDoodle, makeLathe, makePrimitive, makeSweep, naturalSize, objectName, sweepAnchor, sweepPosition, sweepShape, visibleCenter } from './objects'
 import { newId } from '../engine/geom'
 import { PRESET_NAMES, presetByName } from './lighting'
 import { loadHdri } from './renderer'
 import type { SceneLayer } from './scene-layer'
 import { activeScene, allScenes, sceneEdit, selectNode, threeState } from './state'
 import {
-  DEFAULT_LENS, DEFAULT_TILT, FINISHES, LIGHT_KINDS, PATTERNS, SURFACES, VIEW_TRANSFORMS,
+  DEFAULT_LENS, DEFAULT_RENDER, DEFAULT_TILT, FINISHES, PATH_SAMPLES, RENDER_QUALITIES, LIGHT_KINDS, PATTERNS, SURFACES, VIEW_TRANSFORMS,
   type DeformData, type Finish, type GradientData, type GroupData, type HdriData, type LightData, type LightKind, type ObjectData,
   type PatternData, type PrimitiveShape, type RenderSettings, type ShapeId, type SurfaceData, type SweepSection, type Vec3, type ViewState,
-  type CurveData, PRIMITIVES
+  type CurveData, type MaterialData, type AimAxis, type ConstraintData, type ConstraintKind, type CameraData, PRIMITIVES
 } from './types'
+import { CARBON_LIBRARY, findMetalFinish, METAL_FINISHES, METAL_LIBRARY, metalFromWords, metalLook, namedLook } from './metals'
+import { changeGraph, newGraphObject, tellGraph, type GraphSpec } from './geo/api'
+import { editGraph, readGraph } from './geo/edit'
+import { savedLooks } from './geo/copies'
+import { FINISH_PRESETS, MATERIAL_LIBRARY, cleanMaterial, rebaseGlass, type LibraryMaterial } from './materials'
+import { describeMaterial } from './describe'
+import { photoGraph, photoTile } from './photo-material'
 import { loadManifold } from './manifold'
 import { mapCurve } from './modifiers'
+import { addMesh, getMesh, meshStats } from './mesh-store'
+import { paintPending, paintSize } from './paint'
+import { addPictureCanvas, pictureCanvas, picturesReady } from './pictures'
+import { tilesOf } from './tiles'
+import { graphPictures, type NodeGraph } from './nodes'
+import { decodeImage } from '../engine/io'
+import type { Layer } from '../engine/layer'
+import { editObject, sculptObject, type EditResult, type MeshOp, type SculptRequest, type SculptResult } from './mesh-edit'
+import { bakeObject, layerOut, paintObject, primeOcclusion, unwrapForPaint, type BakeRequest, type BakeResult, type PaintRequest, type PaintResult } from './paint-ops'
+import type { UnwrapResult } from './uv-tools'
 import {
   addModifier, curveBase, curveFrom, curveObject, imageToScene, modifierOut, removeModifier, svgToScene, textToScene, updateModifier,
   type ArtResult, type ArtSpec, type ModifierSpec
 } from './modeling'
 import type { TraceOptions } from './outlines'
+import { bodyApi, type SurfaceSpec } from './body-tools'
 
 export interface Object3DSpec {
   shape: ShapeId
@@ -41,6 +60,11 @@ export interface Object3DSpec {
   depth?: number
   /** Degrees. z spins in the canvas plane (positive = clockwise), y turns, x tilts. Defaults to a slight 3/4 tilt. */
   rotation?: { x?: number; y?: number; z?: number }
+  /**
+   * The point it turns and scales about, canvas pixels in the same frame as x, y, z.
+   * Moving it never moves the object. null puts it back in the middle.
+   */
+  pivot?: { x?: number; y?: number; z?: number } | null
   /** Any CSS color. Defaults to the current primary color. */
   color?: string
   finish?: Finish
@@ -79,6 +103,8 @@ export interface Object3DSpec {
   twist?: number
   /** Bends, twists or tapers the shape along its height. null removes it. */
   deform?: DeformData | null
+  /** Physical settings on top of the finish (reported; set them with set_material). */
+  material?: Record<string, unknown>
   /** Light the surface gives off, 0 upward. Above 1 it blooms in a high-quality render. */
   glow?: number
   /** 0 to 1. */
@@ -130,6 +156,8 @@ export interface GroupSpec {
   /** Degrees, like an object's. */
   rotation?: { x?: number; y?: number; z?: number }
   scale?: number
+  /** Moves the pivot to this point (same frame as x, y, z) without moving the group; null: the middle of what it holds. */
+  pivot?: { x?: number; y?: number; z?: number } | null
   visible?: boolean
   locked?: boolean
   name?: string
@@ -164,8 +192,22 @@ export interface ViewSpec {
   pan_y?: number
   lens?: number
   roll?: number
+  /** Depth of the point the camera looks at, doc pixels toward the viewer. */
+  pan_z?: number
+  /** Puts the camera here (canvas pixels, z toward the viewer)... */
+  position?: { x?: number; y?: number; z?: number }
+  /** ...looking at this point (default: what it looks at now). */
+  target?: { x?: number; y?: number; z?: number }
   /** Back to the flat canvas view before applying the rest. */
   reset?: boolean
+  /** set_3d_view only: the camera object to render through, or "none" (or null) for the layer's own view. */
+  camera?: string | null
+}
+
+/** A camera object: a view plus a name, and whether the layer renders through it. */
+export interface CameraSpec extends Omit<ViewSpec, 'camera'> {
+  name?: string
+  active?: boolean
 }
 
 export interface HdriSpec {
@@ -188,6 +230,34 @@ export interface GradientSpec {
 /** Render settings as the bridge takes them; bloom_radius is spelled the way the tools spell it. */
 export interface RenderSpec extends Partial<Omit<RenderSettings, 'bloomRadius'>> {
   bloom_radius?: number
+}
+
+/** The part of a canvas its pixels fill, copied out; null when it is empty. */
+export function trimToPixels(src: HTMLCanvasElement): { canvas: HTMLCanvasElement; x: number; y: number; w: number; h: number } | null {
+  const W = src.width, H = src.height
+  const { data } = src.getContext('2d')!.getImageData(0, 0, W, H)
+  let x0 = W, y0 = H, x1 = -1, y1 = -1
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      if (data[(y * W + x) * 4 + 3] < 4) continue
+      if (x < x0) x0 = x
+      if (x > x1) x1 = x
+      if (y < y0) y0 = y
+      if (y > y1) y1 = y
+    }
+  }
+  if (x1 < 0) return null
+  // A pixel of clear border, so the cut-out edge filters cleanly.
+  x0 = Math.max(0, x0 - 1)
+  y0 = Math.max(0, y0 - 1)
+  x1 = Math.min(W - 1, x1 + 1)
+  y1 = Math.min(H - 1, y1 + 1)
+  const w = x1 - x0 + 1, h = y1 - y0 + 1
+  const canvas = document.createElement('canvas')
+  canvas.width = w
+  canvas.height = h
+  canvas.getContext('2d')!.drawImage(src, x0, y0, w, h, 0, 0, w, h)
+  return { canvas, x: x0, y: y0, w, h }
 }
 
 const SHAPES: string[] = [...PRIMITIVES.map((p) => p.id), 'doodle', 'lathe', 'sweep']
@@ -326,6 +396,7 @@ function toSpec(o: ObjectData, layerId: string, issues: string[] = []): { id: st
     height: Math.round(o.size.h * 100) / 100,
     depth: Math.round(o.size.d * 100) / 100,
     rotation: fromRotation(o.rotation),
+    ...(o.pivot ? { pivot: { x: r2(o.position.x + o.pivot.x), y: r2(o.position.y + o.pivot.y), z: r2(o.position.z + o.pivot.z) } } : {}),
     color: o.color,
     finish: o.finish,
     ...(o.gradient ? { gradient: o.gradient } : {}),
@@ -335,6 +406,7 @@ function toSpec(o: ObjectData, layerId: string, issues: string[] = []): { id: st
     ...(o.pattern ? { pattern: o.pattern } : {}),
     ...(o.surface ? { surface: o.surface } : {}),
     ...(o.deform ? { deform: o.deform } : {}),
+    ...(o.material ? { material: structuredClone(o.material) as Record<string, unknown> } : {}),
     ...(o.visible === false ? { visible: false } : {}),
     ...(o.modifiers?.length ? { modifiers: o.modifiers.map(modifierOut) } : {}),
     ...(issues.length ? { modifier_issues: issues } : {}),
@@ -348,6 +420,20 @@ function toSpec(o: ObjectData, layerId: string, issues: string[] = []): { id: st
         }
       : {}),
     ...(o.shape === 'lathe' ? { profile: o.profile ?? [], ...(o.smooth ? { smooth: true } : {}) } : {}),
+    ...(o.shape === 'mesh' ? { mesh: meshStats(o.mesh ?? '') ?? { missing: true } } : {}),
+    ...(o.loft
+      ? {
+          loft: {
+            curves: o.loft.curves.length, points: o.loft.curves[0]?.points.length ?? 0, ...(o.loft.guides?.length ? { guides: o.loft.guides.length } : {}),
+            ...(o.loft.thickness ? { thickness: o.loft.thickness } : {}), ...(o.loft.mirror ? { mirror: o.loft.mirror } : {}), ...(o.loft.cuts?.length ? { openings: o.loft.cuts.length } : {})
+          }
+        }
+      : {}),
+    ...(o.multires ? { multires: { ...o.multires } } : {}),
+    ...(o.constraints?.length ? { constraints: o.constraints.map(constraintOut) } : {}),
+    ...(o.skin ? { skin: { rig: o.skin.rig, bones: o.skin.bones.length } } : {}),
+    ...(o.shapeKeys?.length ? { shape_keys: o.shapeKeys.map((k) => ({ id: k.id, name: k.name, value: r2(k.value) })) } : {}),
+    ...(o.paint ? { paint: { size: paintSize(o), ...(tilesOf(o) > 1 ? { tiles: tilesOf(o) } : {}), layers: o.paint.layers.map(layerOut) } } : {}),
     ...(o.shape === 'sweep'
       ? {
           path: (o.path ?? []).map((p) => ({
@@ -382,6 +468,94 @@ function issuesOf(scene: SceneLayer, id: string): { modifier_issues?: string[] }
   return list.length ? { modifier_issues: list } : {}
 }
 
+/** A constraint as the AI sees it (axes as a list, no stored rest transform). */
+function constraintOut(c: ConstraintData): Record<string, unknown> {
+  const axes = c.axes ? (['x', 'y', 'z'] as const).filter((a) => c.axes![a]) : undefined
+  return {
+    id: c.id,
+    kind: c.kind,
+    ...(c.target ? { target: c.target } : {}),
+    ...(c.influence !== undefined && c.influence !== 1 ? { influence: c.influence } : {}),
+    ...(c.on === false ? { on: false } : {}),
+    ...(axes && axes.length < 3 ? { axes } : {}),
+    ...(c.offset ? { offset: true } : {}),
+    ...(c.aim ? { aim: c.aim } : {}),
+    ...(c.min ? { min: c.min } : {}),
+    ...(c.max ? { max: c.max } : {})
+  }
+}
+
+export interface ConstraintSpec {
+  id?: string
+  kind?: string
+  target?: string | null
+  influence?: number
+  on?: boolean
+  axes?: string[]
+  offset?: boolean
+  aim?: string
+  min?: Partial<Vec3>
+  max?: Partial<Vec3>
+  /** Take the target's current transform as the new starting point. */
+  reset?: boolean
+}
+
+export interface ConstraintsRequest {
+  add?: ConstraintSpec[]
+  update?: ConstraintSpec[]
+  remove?: string[]
+  clear?: boolean
+}
+
+const AIMS = ['+x', '-x', '+y', '-y', '+z', '-z']
+
+function constraintPatch(scene: SceneLayer, owner: string, spec: ConstraintSpec, base: ConstraintData | null, where: string): ConstraintData {
+  const kind = (spec.kind ?? base?.kind) as ConstraintKind
+  if (!CONSTRAINT_KINDS.includes(kind)) throw new Error(`${where}.kind must be one of ${CONSTRAINT_KINDS.join(', ')}.`)
+  const c: ConstraintData = base ? { ...base, kind } : { id: newId('con'), kind }
+  if (spec.target !== undefined) c.target = spec.target || undefined
+  if (needsTarget(kind)) {
+    if (!c.target) throw new Error(`${where}: ${kind} needs a target (an object or group id on the same 3D layer).`)
+    const k = scene.nodeKind(c.target)
+    if (k !== 'object' && k !== 'group') throw new Error(`${where}.target "${c.target}" is not an object or group on the same 3D layer.`)
+    if (c.target === owner) throw new Error(`${where}: an object can't be constrained to itself.`)
+  } else delete c.target
+  if (spec.influence !== undefined) {
+    if (!Number.isFinite(spec.influence)) throw new Error(`${where}.influence must be a number from 0 to 1.`)
+    c.influence = Math.min(1, Math.max(0, spec.influence))
+  }
+  if (spec.on !== undefined) c.on = spec.on === false ? false : undefined
+  if (spec.axes !== undefined) {
+    const set = new Set(spec.axes.map((a) => String(a).toLowerCase()))
+    for (const a of set) if (!['x', 'y', 'z'].includes(a)) throw new Error(`${where}.axes lists "${a}"; use x, y and z.`)
+    if (!set.size) throw new Error(`${where}.axes needs at least one of x, y, z.`)
+    c.axes = set.size === 3 ? undefined : { x: set.has('x'), y: set.has('y'), z: set.has('z') }
+  }
+  if (spec.offset !== undefined) c.offset = spec.offset === true ? true : undefined
+  if (spec.aim !== undefined) {
+    const a = String(spec.aim).toLowerCase().replace(/^([xyz])$/, '+$1')
+    if (!AIMS.includes(a)) throw new Error(`${where}.aim must be one of ${AIMS.join(', ')}.`)
+    c.aim = a === '+z' ? undefined : (a as AimAxis)
+  }
+  const range = (v: Partial<Vec3> | undefined, name: string): Partial<Vec3> | undefined => {
+    if (!v) return undefined
+    const out: Partial<Vec3> = {}
+    for (const a of ['x', 'y', 'z'] as const) {
+      if (v[a] === undefined || v[a] === null) continue
+      if (!Number.isFinite(v[a])) throw new Error(`${where}.${name}.${a} must be a number.`)
+      out[a] = v[a]
+    }
+    return Object.keys(out).length ? out : undefined
+  }
+  if (spec.min !== undefined) c.min = range(spec.min, 'min')
+  if (spec.max !== undefined) c.max = range(spec.max, 'max')
+  if ((kind === 'limit_location' || kind === 'limit_rotation') && !c.min && !c.max) throw new Error(`${where}: ${kind} needs min or max.`)
+  // The target's starting point: new targets and resets take it now.
+  if (c.target && (!c.rest || spec.reset || spec.target !== undefined || spec.offset !== undefined || !base)) c.rest = scene.constraintRest(c.target)
+  if (!c.target) delete c.rest
+  return c
+}
+
 function groupOut(scene: SceneLayer, g: GroupData): Record<string, unknown> {
   const { groups, objects } = scene.childrenOf(g.id)
   const b = scene.projectedBox(g.id)
@@ -399,6 +573,10 @@ function groupOut(scene: SceneLayer, g: GroupData): Record<string, unknown> {
     scale: r2(g.scale),
     ...(g.visible === false ? { visible: false } : {}),
     ...(g.locked ? { locked: true } : {}),
+    ...(g.hinge ? { hinge: { property: `rotation_${g.hinge.axis}`, open: r2((g.hinge.axis === 'z' ? -g.hinge.open : g.hinge.open) / DEG) } } : {}),
+    ...(g.build ? { build: { seed: g.build.seed, sizes: g.build.sizes } } : {}),
+    ...(g.constraints?.length ? { constraints: g.constraints.map(constraintOut) } : {}),
+    ...(g.bones?.length ? { rig: { bones: g.bones.length, names: g.bones.slice(0, 40).map((b) => b.name) } } : {}),
     children: [...groups.map((x) => x.id), ...objects.map((o) => o.id)],
     // Where the group shows on the canvas now.
     ...(b ? { box: { left: r2(b.x), top: r2(b.y), right: r2(b.x + b.w), bottom: r2(b.y + b.h) } } : {})
@@ -419,7 +597,7 @@ function lightOut(scene: SceneLayer, l: LightData): Record<string, unknown> {
     power: r2(l.power),
     ...(l.kind === 'area' ? { width: r2(l.width), height: r2(l.height) } : { radius: r2(l.radius) }),
     ...(l.kind === 'spot' ? { angle: r2(l.angle), blend: r2(l.blend) } : {}),
-    shadows: l.kind === 'area' ? false : l.shadows,
+    shadows: l.shadows,
     ...(l.visible === false ? { visible: false } : {})
   }
 }
@@ -460,8 +638,292 @@ function lightPatch(spec: LightSpec, base?: LightData): Partial<LightData> {
   return out
 }
 
+// ── Materials ───────────────────────────────────────────────────────────
+
+/** A look to put on objects: a library material, a finish, a colour and physical settings. */
+export interface LookSpec {
+  /** A library material's id (built in or saved): its finish, colour and settings. */
+  preset?: string
+  /** With a metal as preset: how it is finished (three/metals.ts). */
+  metal_finish?: string
+  finish?: string
+  color?: string
+  /** Physical settings on top of the finish. null removes them. */
+  material?: Record<string, unknown> | null
+  /** Keep the object's own settings and change only the ones given (default), or start from the finish's. */
+  merge?: boolean
+  /** Words for a material ("dark brushed steel"): like a preset, it replaces what the object had (three/describe.ts). */
+  describe?: string
+  /** A photo of a surface, made into a seamless tile with relief (three/photo-material.ts). */
+  photo?: PhotoSpec
+}
+
+export interface PhotoSpec {
+  /** A picture file, or the pixels themselves. */
+  file?: string
+  canvas?: HTMLCanvasElement
+  /** How many times it repeats across the object's UV layout. Default 2. */
+  repeat?: number
+  /** How much of the photo's own lighting is taken out, 0 to 1. Default 1. */
+  flatten?: number
+  /** Relief height, 0 to 1. Default 0.35. */
+  bump?: number
+}
+
+/** A photo's tile as pictures and the node graph that puts it on, around `roughness`. */
+async function photoLook(spec: PhotoSpec, roughness: number): Promise<{ graph: NodeGraph; color: string }> {
+  let canvas = spec.canvas
+  if (!canvas) {
+    if (!spec.file) throw new Error('photo needs a file (a path to a PNG or JPEG) or a layer.')
+    const file = await window.sxpaint?.readFile(spec.file)
+    if (!file) throw new Error(`Couldn't read ${spec.file}. Check that the file exists.`)
+    canvas = await decodeImage(file.data, /\.svg$/i.test(spec.file) ? 'image/svg+xml' : undefined)
+  }
+  if (canvas.width < 8 || canvas.height < 8) throw new Error('The photo is too small to make a material from.')
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })
+  if (!ctx) throw new Error('The photo could not be read.')
+  const px = ctx.getImageData(0, 0, canvas.width, canvas.height)
+  // As fine as the photo is, up to 1024 px (the node bake's size).
+  const side = Math.min(canvas.width, canvas.height)
+  const tile = photoTile({ data: px.data, width: px.width, height: px.height }, { size: Math.min(1024, Math.max(64, 2 ** Math.round(Math.log2(side)))), flatten: spec.flatten })
+  const picture = (data: Uint8ClampedArray): string => {
+    const c = document.createElement('canvas')
+    c.width = c.height = tile.size
+    c.getContext('2d')!.putImageData(new ImageData(new Uint8ClampedArray(data), tile.size, tile.size), 0, 0)
+    return addPictureCanvas(c)
+  }
+  const graph = photoGraph({ albedo: picture(tile.albedo), height: picture(tile.height), repeat: spec.repeat, roughness, bump: spec.bump })
+  return { graph, color: tile.color }
+}
+
+let saved: LibraryMaterial[] | null = null
+
+/** The user's saved materials, read once from the app's settings. */
+async function savedMaterials(): Promise<LibraryMaterial[]> {
+  if (saved) return saved
+  const api = window.sxpaint
+  const raw = api ? await api.getMaterials().catch(() => ({})) : {}
+  const out: LibraryMaterial[] = []
+  for (const [id, value] of Object.entries(raw ?? {})) {
+    try {
+      const v = value as { label?: unknown; finish?: unknown; color?: unknown; material?: unknown }
+      const finish = finishOf(typeof v.finish === 'string' ? v.finish : 'soft-plastic')!
+      out.push({
+        id,
+        label: typeof v.label === 'string' ? v.label : id,
+        finish,
+        ...(typeof v.color === 'string' ? { color: colorHex(v.color) } : {}),
+        ...(v.material ? { material: cleanMaterial(v.material, materialColour) } : {})
+      })
+    } catch {
+      // A saved material that no longer reads is skipped, not fatal.
+    }
+  }
+  saved = out
+  savedLooks.list = out
+  return out
+}
+// A graph's materials may name a saved one before anything read them.
+savedLooks.load = () => void savedMaterials()
+
+const materialColour = (c: string, field: string): string => {
+  const hex = colorHex(c)
+  if (!hex) throw new Error(`${field} must be a colour.`)
+  return hex
+}
+
+/** Every material by id: the built-in library, then the user's saved ones (which may replace a built-in). */
+export async function materialLibrary(): Promise<LibraryMaterial[]> {
+  const mine = await savedMaterials()
+  const ids = new Set(mine.map((m) => m.id))
+  return [...[...MATERIAL_LIBRARY, ...CARBON_LIBRARY, ...METAL_LIBRARY].filter((m) => !ids.has(m.id)).map((m) => ({ ...m, builtIn: true })), ...mine]
+}
+
+/** Image nodes may name a file: it is read and stored as a picture, and the node keeps the picture's id. */
+async function loadGraphFiles(material: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const g = material.nodes as { nodes?: unknown; groups?: unknown } | null | undefined
+  if (!g || typeof g !== 'object' || !Array.isArray(g.nodes)) return material
+  const load = (list: unknown[], at: string): Promise<unknown[]> =>
+    Promise.all(
+      (list as Array<Record<string, unknown>>).map(async (n, i) => {
+        const params = n?.params as Record<string, unknown> | undefined
+        if (!params || params.file === undefined) return n
+        if (n.type !== 'image') throw new Error(`${at}[${i}]: only image nodes take file.`)
+        const path = String(params.file)
+        const file = await window.sxpaint?.readFile(path)
+        if (!file) throw new Error(`Couldn't read ${path} for ${at}[${i}]. Check that the file exists.`)
+        const canvas = await decodeImage(file.data, /\.svg$/i.test(path) ? 'image/svg+xml' : undefined)
+        const { file: _file, ...rest } = params
+        void _file
+        return { ...n, params: { ...rest, picture: addPictureCanvas(canvas) } }
+      })
+    )
+  const nodes = await load(g.nodes, 'material.nodes.nodes')
+  // Image nodes inside groups may name files too.
+  const groups = Array.isArray(g.groups)
+    ? await Promise.all((g.groups as Array<Record<string, unknown>>).map(async (d, i) => (d && Array.isArray(d.nodes) ? { ...d, nodes: await load(d.nodes, `material.nodes.groups[${i}].nodes`) } : d)))
+    : g.groups
+  return { ...material, nodes: { ...g, nodes, ...(groups !== undefined ? { groups } : {}) } }
+}
+
+/**
+ * What `look` changes on `obj`, checked. `size` is the object's glass size
+ * now (SceneLayer.glassSizeOf): thickness and attenuation given are pixels at
+ * that size, so what the object had is restated at it first, and the result
+ * scales with the object from there (materials.ts resolveMaterial).
+ */
+export async function lookPatch(obj: ObjectData, look: LookSpec, size?: number): Promise<Partial<ObjectData>> {
+  const out: Partial<ObjectData> = {}
+  let base: MaterialData | undefined = look.merge === false ? undefined : obj.material
+  if (base && size) base = rebaseGlass(base, size)
+  if (look.preset !== undefined) {
+    const id = String(look.preset).trim().toLowerCase()
+    const lib = await materialLibrary()
+    const named = metalFromWords(id)
+    const finish = look.metal_finish !== undefined ? findMetalFinish(String(look.metal_finish)) : undefined
+    if (look.metal_finish !== undefined && !finish) throw new Error(`There is no metal finish "${look.metal_finish}". There are: ${METAL_FINISHES.map((f) => f.id).join(', ')}.`)
+    if (finish && !named) throw new Error(`metal_finish goes with a metal as preset, not "${look.preset}".`)
+    // A library name wins ("gold", "brushed-steel"), unless a finish is asked for.
+    const m = (finish ? undefined : lib.find((x) => x.id.toLowerCase() === id || x.label.toLowerCase() === id)) ?? (named ? (finish ? metalLook(named.metal, finish) : namedLook(named)) : undefined)
+    if (!m) throw new Error(`There is no material "${look.preset}". Library: ${lib.map((x) => x.id).join(', ')}. Any metal also takes a finish: ${METAL_FINISHES.map((f) => f.id).join(', ')} ("brushed titanium").`)
+    out.finish = m.finish
+    if (m.color) out.color = m.color
+    // A library material replaces what the object had.
+    base = m.material ? structuredClone(m.material) : undefined
+  }
+  if (look.describe !== undefined) {
+    const lib = await materialLibrary()
+    const named = metalFromWords(String(look.describe))
+    const d = named?.finish ? { ...namedLook(named), color: namedLook(named).color! } : describeMaterial(String(look.describe), lib)
+    out.finish = d.finish
+    out.color = d.color
+    // Described words replace what the object had, as a preset does.
+    base = d.material ? structuredClone(d.material) : undefined
+  }
+  if (look.finish !== undefined) out.finish = finishOf(look.finish)
+  if (look.color !== undefined) out.color = materialColour(look.color, 'color')
+  if (look.material === null) base = undefined
+  else if (look.material !== undefined) {
+    const given: Record<string, unknown> = { ...(await loadGraphFiles(look.material)) }
+    // Only what is given of the raised detail changes: { mid: 0 } keeps the amount it had.
+    if (base?.displacement && given.displacement && typeof given.displacement === 'object') given.displacement = { ...base.displacement, ...given.displacement }
+    if (base?.craft && given.craft && typeof given.craft === 'object') {
+      // Another kind of work starts from its own size and depth.
+      const { size, depth, ...kept } = base.craft
+      const same = (given.craft as { kind?: string }).kind === undefined || (given.craft as { kind?: string }).kind === base.craft.kind
+      given.craft = { ...(same ? base.craft : kept), ...given.craft }
+    }
+    const next = cleanMaterial(given, materialColour) ?? {}
+    base = { ...(base ?? {}), ...next }
+    // A graph and a texture stack don't add up: the one just given replaces the other.
+    if (next.nodes) delete base.textures
+    else if (next.textures) delete base.nodes
+    if (given.nodes === null) delete base.nodes
+    if (given.displacement === null) delete base.displacement
+    if (given.craft === null) delete base.craft
+  }
+  if (look.photo) {
+    // The photo is the colour and relief; the roughness it varies around is the material's own.
+    const finish = out.finish ?? obj.finish
+    const roughness = base?.roughness ?? FINISH_PRESETS[finish]?.roughness ?? 0.6
+    const { graph, color } = await photoLook(look.photo, roughness)
+    base = { ...(base ?? {}), nodes: graph }
+    delete base.textures
+    if (look.color === undefined) out.color = color
+  }
+  if (base && size) base = rebaseGlass(base, size)
+  out.material = base && Object.keys(base).length ? base : undefined
+  return out
+}
+
+/** The objects an id names: the object itself, or every object in a group. '*' is every object on the layer. */
+function objectsNamed(id: string): { scene: SceneLayer; ids: string[] } {
+  if (id === '*') {
+    const scene = sceneForLighting()
+    return { scene, ids: scene.objects.map((o) => o.id) }
+  }
+  for (const scene of allScenes()) {
+    const kind = scene.nodeKind(id)
+    if (kind === 'object') return { scene, ids: [id] }
+    if (kind === 'group') return { scene, ids: scene.descendants(id).filter((d) => scene.nodeKind(d) === 'object') }
+  }
+  throw new Error(`There is no 3D object or group with id "${id}". Call list_3d_objects to see the ids.`)
+}
+
 function viewOut(v: ViewState): Record<string, number> {
-  return { yaw: r2(v.yaw), pitch: r2(v.pitch), zoom: r2(v.zoom ?? 1), pan_x: r2(v.panX ?? 0), pan_y: r2(v.panY ?? 0), lens: r2(v.lens ?? DEFAULT_LENS), roll: r2(v.roll ?? 0) }
+  return {
+    yaw: r2(v.yaw), pitch: r2(v.pitch), zoom: r2(v.zoom ?? 1), pan_x: r2(v.panX ?? 0), pan_y: r2(v.panY ?? 0), lens: r2(v.lens ?? DEFAULT_LENS), roll: r2(v.roll ?? 0),
+    ...(v.panZ ? { pan_z: r2(v.panZ) } : {})
+  }
+}
+
+const r2v = (p: Vec3): Vec3 => ({ x: r2(p.x), y: r2(p.y), z: r2(p.z) })
+
+function cameraOut(scene: SceneLayer, c: CameraData): Record<string, unknown> {
+  const place = scene.cameraPlace(c.id)
+  return {
+    id: c.id,
+    layerId: scene.layer.id,
+    kind: 'camera',
+    name: c.name,
+    shot: c.number,
+    active: scene.activeCamera === c.id,
+    ...viewOut(c),
+    position: r2v(place.position),
+    target: r2v(place.target)
+  }
+}
+
+/** The view fields of a set_3d_view, add_3d_camera or update_3d_camera call, checked. */
+function viewPatchOf(spec: ViewSpec): Partial<ViewState> {
+  const n = (v: unknown, name: string, lo: number, hi: number): number | undefined => {
+    if (v === undefined) return undefined
+    if (typeof v !== 'number' || !Number.isFinite(v)) throw new Error(`${name} must be a number.`)
+    return Math.max(lo, Math.min(hi, v))
+  }
+  return {
+    ...(spec.yaw !== undefined ? { yaw: n(spec.yaw, 'yaw', -3600, 3600)! } : {}),
+    ...(spec.pitch !== undefined ? { pitch: n(spec.pitch, 'pitch', -85, 85)! } : {}),
+    ...(spec.zoom !== undefined ? { zoom: n(spec.zoom, 'zoom', 0.05, 20) } : {}),
+    ...(spec.pan_x !== undefined ? { panX: n(spec.pan_x, 'pan_x', -1e5, 1e5) } : {}),
+    ...(spec.pan_y !== undefined ? { panY: n(spec.pan_y, 'pan_y', -1e5, 1e5) } : {}),
+    ...(spec.pan_z !== undefined ? { panZ: n(spec.pan_z, 'pan_z', -1e5, 1e5) } : {}),
+    ...(spec.lens !== undefined ? { lens: n(spec.lens, 'lens', 8, 2000) } : {}),
+    ...(spec.roll !== undefined ? { roll: n(spec.roll, 'roll', -360, 360) } : {})
+  }
+}
+
+/** Applies a view spec (orbit fields, then position/target aiming) to a camera object, or to the view shown for undefined. */
+function applyViewSpec(scene: SceneLayer, id: string | undefined, spec: ViewSpec): void {
+  const patch = viewPatchOf(spec)
+  if (id) scene.setCamera(id, patch)
+  else scene.setView(patch)
+  if (spec.position || spec.target) {
+    const now = scene.cameraPlace(id)
+    const pt = (p: ViewSpec['position'], base: Vec3, name: string): Vec3 => {
+      const out = { x: p?.x ?? base.x, y: p?.y ?? base.y, z: p?.z ?? base.z }
+      if (![out.x, out.y, out.z].every(Number.isFinite)) throw new Error(`${name} must have numbers for x, y and z.`)
+      return out
+    }
+    scene.aimCamera(id, pt(spec.position, now.position, 'position'), pt(spec.target, now.target, 'target'))
+  }
+}
+
+/** A pivot field: undefined leaves it, null resets it, a point (missing axes from the pivot now) moves it. */
+function pivotOf(scene: SceneLayer, id: string, p: Object3DSpec['pivot']): Vec3 | null | undefined {
+  if (p === undefined) return undefined
+  if (p === null) return null
+  if (typeof p !== 'object') throw new Error('pivot must be { x, y, z } in canvas pixels, or null for the middle.')
+  const now = scene.pivotPoint(id)!
+  const out = { x: p.x ?? now.x, y: p.y ?? now.y, z: p.z ?? now.z }
+  if (![out.x, out.y, out.z].every(Number.isFinite)) throw new Error('pivot x, y and z must be numbers.')
+  return out
+}
+
+function findCamera(id: string): SceneLayer {
+  const scene = allScenes().find((s) => s.getCamera(id))
+  if (!scene) throw new Error(`There is no camera with id "${id}". get_canvas_info lists cameras_3d.`)
+  return scene
 }
 
 function sceneForLighting(): SceneLayer {
@@ -472,11 +934,21 @@ function sceneForLighting(): SceneLayer {
 
 export async function exportGlbFrom(scene: SceneLayer): Promise<Uint8Array> {
   if (scene.objects.length === 0) throw new Error('This 3D layer has no objects to export.')
+  await scene.shapesReady()
   const group = scene.exportGroup()
   const result = await new GLTFExporter().parseAsync(group, { binary: true })
   group.traverse((child) => ((child as { material?: { dispose(): void } }).material)?.dispose())
   if (!(result instanceof ArrayBuffer)) throw new Error('The 3D exporter returned an unexpected result.')
   return new Uint8Array(result)
+}
+
+/** Colours in graphs may be written any way the app takes them. */
+const geoColor = (c: string, at: string): string => {
+  try {
+    return colorHex(c)!
+  } catch {
+    throw new Error(`${at} must be a colour like #c04a2a.`)
+  }
 }
 
 export const threeApi = {
@@ -542,6 +1014,35 @@ export const threeApi = {
     return { id: added.id }
   },
 
+  /**
+   * A 2D layer standing in 3D: a flat card showing the layer's pixels, cut out
+   * by their alpha, at the spot they fill (or x, y). The layer itself is hidden
+   * so the picture isn't there twice. One undo step.
+   */
+  async addCard(spec: { layer: Layer; x?: number; y?: number; z?: number; rotation?: Partial<Vec3>; finish?: string; name?: string; hideLayer?: boolean }): Promise<{ id: string; box: { x: number; y: number; w: number; h: number } }> {
+    const { layer } = spec
+    if (layer.kind === '3d') throw new Error(`${layer.name} is a 3D layer; a card shows a 2D layer.`)
+    const cut = trimToPixels(layer.canvas)
+    if (!cut) throw new Error(`${layer.name} is empty, so there is nothing to put on a card.`)
+    const finish = spec.finish === undefined ? 'matte' : finishOf(spec.finish)
+    const center = { x: spec.x ?? cut.x + cut.w / 2, y: spec.y ?? cut.y + cut.h / 2 }
+    if (!Number.isFinite(center.x) || !Number.isFinite(center.y)) throw new Error('x and y must be numbers (document pixels).')
+    const existing = activeScene()
+    const obj = makePrimitive(existing, 'plane', center, { w: cut.w, h: cut.h, d: 2 }, {
+      color: '#ffffff', finish, z: spec.z, rotation: toRotation(spec.rotation ?? { x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 0 })
+    })
+    obj.card = addPictureCanvas(cut.canvas)
+    obj.name = spec.name?.trim() || `${layer.name} card`
+    return editor.bundle('Add card', () => {
+      const scene = ensureScene()
+      sceneEdit(scene, 'Add card', () => scene.addObject(obj))
+      if (spec.hideLayer !== false && layer.visible) editor.setLayerProps(layer.id, { visible: false }, 'Hide layer')
+      threeState().set({ selectedId: obj.id })
+      scene.render()
+      return { id: obj.id, box: { x: cut.x, y: cut.y, w: cut.w, h: cut.h } }
+    })
+  },
+
   updateObject(id: string, patch: Partial<Object3DSpec>): void {
     const { scene, obj } = findObject(id)
     if (patch.shape && patch.shape !== obj.shape) throw new Error('An object\'s shape can\'t change. Remove it and add a new one.')
@@ -551,7 +1052,7 @@ export const threeApi = {
       next.position = { x: patch.x ?? obj.position.x, y: patch.y ?? obj.position.y, z: patch.z ?? obj.position.z }
     }
     if (hasSize(patch)) {
-      next.size = sizeOf(patch, obj.shape === 'doodle' || obj.shape === 'lathe' || obj.shape === 'sweep' ? 'cube' : obj.shape, obj.size)
+      next.size = sizeOf(patch, obj.shape === 'doodle' || obj.shape === 'lathe' || obj.shape === 'sweep' || obj.shape === 'mesh' ? 'cube' : obj.shape, obj.size)
     }
     if (patch.rotation) {
       const cur = fromRotation(obj.rotation)
@@ -637,9 +1138,12 @@ export const threeApi = {
         ;(next as Record<string, unknown>)[k] = rebuilt[k]
       }
     }
+    const pivotAt = pivotOf(scene, id, patch.pivot)
     sceneEdit(scene, 'Edit 3D object', () => {
       scene.updateObject(id, next)
       if (patch.parent !== undefined && (patch.parent || undefined) !== scene.parentOf(id)) scene.setParent(id, patch.parent || undefined)
+      // After the move and turn, so the pivot lands where asked in the object's final frame.
+      if (pivotAt !== undefined) scene.setPivot(id, pivotAt)
     })
     scene.render()
   },
@@ -687,6 +1191,16 @@ export const threeApi = {
     return { id: obj.id }
   },
 
+  /** A smooth surface through curves: a new object, or new curves for one it made. */
+  surface(id: string | undefined, spec: SurfaceSpec, given: Partial<Object3DSpec>): { id: string; notes: string[] } {
+    const look: Partial<ObjectData> = lookOf(given)
+    if (given.color !== undefined) look.color = colorHex(given.color)
+    if (given.finish !== undefined) look.finish = finishOf(given.finish)
+    if (given.gradient !== undefined) look.gradient = gradientOf(given.gradient)
+    if (given.parent && !id) look.parent = given.parent
+    return id ? bodyApi.reshape(id, spec, look) : bodyApi.addSurface(spec, look)
+  },
+
   /** Adds a modifier step, or a recipe (coin-edge, engrave, emboss), to an object. */
   async addModifier(id: string, spec: ModifierSpec): Promise<Record<string, unknown>> {
     const { scene, obj } = findObject(id)
@@ -700,6 +1214,27 @@ export const threeApi = {
     return { id, modifiers: modifiers.map(modifierOut), ...issuesOf(scene, id) }
   },
 
+  /** Geometry nodes: a new object made by a graph, or a graph put on, changed or taken off one. */
+  async geometryNodes(spec: GraphSpec, at: { x?: number; y?: number; z?: number }, look: Partial<Object3DSpec>): Promise<Record<string, unknown>> {
+    if (spec.id) {
+      const { scene, obj } = findObject(spec.id)
+      return changeGraph(scene, obj, spec, geoColor)
+    }
+    // Checked before a layer is made for it.
+    if (spec.ops) editGraph(readGraph(spec, geoColor), spec.ops, geoColor)
+    else readGraph(spec, geoColor)
+    const scene = ensureScene(), mid = visibleCenter()
+    const o = await newGraphObject(scene, spec, { x: at.x ?? mid.x, y: at.y ?? mid.y, z: at.z }, {
+      ...lookOf(look), ...(look.color !== undefined ? { color: colorHex(look.color) } : {}), ...(look.finish !== undefined ? { finish: finishOf(look.finish) } : {})
+    }, geoColor, look.rotation ? toRotation(look.rotation, DEFAULT_TILT.cube) : undefined)
+    threeState().set({ selectedId: o.id })
+    return tellGraph(scene, o.id)
+  },
+
+  async explainGraph(id: string, step?: string, node?: string): Promise<Record<string, unknown>> {
+    return tellGraph(findObject(id).scene, id, step, { graph: true, node })
+  },
+
   removeModifier(id: string, modifier: string): Record<string, unknown> {
     const { scene, obj } = findObject(id)
     const modifiers = removeModifier(scene, obj, modifier)
@@ -707,12 +1242,52 @@ export const threeApi = {
   },
 
   /** Resolves once modelling (booleans, arrays) can run, so a render shows every modifier. */
+  async unwrapUv(id: string, opts: { force?: boolean; size?: number; tiles?: number }): Promise<UnwrapResult> {
+    const { scene } = findObject(id)
+    return unwrapForPaint(scene, id, opts)
+  },
+
+  async paint3d(id: string, req: PaintRequest, label?: string): Promise<PaintResult> {
+    const { scene } = findObject(id)
+    return paintObject(scene, id, req, label)
+  },
+
+  async bake3d(id: string, req: BakeRequest): Promise<BakeResult> {
+    const { scene } = findObject(id)
+    return bakeObject(scene, id, req)
+  },
+
+  async editMesh(id: string, ops: MeshOp[], label?: string): Promise<EditResult> {
+    const { scene } = findObject(id)
+    return editObject(scene, id, ops, label)
+  },
+
+  sculpt3d(id: string, req: SculptRequest): SculptResult {
+    const { scene } = findObject(id)
+    return sculptObject(scene, id, req)
+  },
+
   async ready(): Promise<void> {
     if (allScenes().some((s) => s.objects.some((o) => o.modifiers?.length))) await loadManifold().catch(() => {})
+    // Pictures in node graphs decode on first use: start them, and wait, so a capture doesn't catch them grey.
+    const pics = allScenes().flatMap((s) => s.objects.flatMap((o) => (o.material?.nodes ? graphPictures(o.material.nodes) : [])))
+    if (pics.length) {
+      for (const id of pics) pictureCanvas(id)
+      await picturesReady()
+    }
+    // Large paint is composited in the background: a capture shows it finished.
+    if (paintPending()) await picturesReady()
   },
 
   /** Deletes an object, a group with everything in it, or a light. */
   removeObject(id: string): void {
+    const cams = allScenes().find((s) => s.getCamera(id))
+    if (cams) {
+      sceneEdit(cams, `Delete ${cams.getCamera(id)!.name.toLowerCase()}`, () => cams.removeCamera(id))
+      cams.render()
+      editor.invalidateOverlay()
+      return
+    }
     const scene = allScenes().find((s) => s.hasNode(id))
     if (!scene) throw new Error(`There is no 3D object, group or light with id "${id}". get_canvas_info lists them.`)
     const name = scene.getObject(id)?.name ?? scene.getGroup(id)?.name ?? scene.getLight(id)?.name ?? '3D object'
@@ -766,12 +1341,98 @@ export const threeApi = {
     if (spec.visible !== undefined) next.visible = spec.visible === false ? false : undefined
     if (spec.locked !== undefined) next.locked = spec.locked === true ? true : undefined
     if (typeof spec.name === 'string' && spec.name.trim()) next.name = spec.name.trim().slice(0, 80)
+    const pivotAt = pivotOf(scene, id, spec.pivot)
     sceneEdit(scene, 'Edit 3D group', () => {
       scene.updateGroup(id, next)
       if (spec.parent !== undefined && (spec.parent || undefined) !== scene.parentOf(id)) scene.setParent(id, spec.parent || undefined)
+      if (pivotAt !== undefined) scene.setPivot(id, pivotAt)
     })
     scene.render()
     return groupOut(scene, scene.getGroup(id)!)
+  },
+
+  /** Renames, sets, copies in, and removes a model's shape keys (one undo step). */
+  setShapeKeys(id: string, req: { set?: { key?: string; name?: string; value?: number }[]; remove?: string[]; from_object?: { object?: string; name?: string } }): Record<string, unknown> {
+    const { scene } = findObject(id)
+    const o = scene.getObject(id)!
+    let keys = (o.shapeKeys ?? []).map((k) => ({ ...k }))
+    const find = (ref: string | undefined, where: string): (typeof keys)[number] => {
+      const k = keys.find((x) => x.id === ref) ?? keys.find((x) => x.name.toLowerCase() === String(ref ?? '').toLowerCase())
+      if (!k) throw new Error(`${where}: "${ref ?? ''}" is not a shape key of "${o.name}" (${keys.map((x) => x.name).join(', ') || 'none yet: sculpt_3d with shape_key makes one'}).`)
+      return k
+    }
+    for (const r of req.remove ?? []) {
+      const k = find(r, 'remove')
+      keys = keys.filter((x) => x !== k)
+    }
+    ;(req.set ?? []).forEach((s, i) => {
+      const k = find(s.key, `set[${i}].key`)
+      if (s.value !== undefined) {
+        if (!Number.isFinite(s.value)) throw new Error(`set[${i}].value must be a number (0 none, 1 all).`)
+        k.value = Math.max(-1, Math.min(2, s.value))
+      }
+      if (typeof s.name === 'string' && s.name.trim()) k.name = s.name.trim().slice(0, 60)
+    })
+    if (req.from_object) {
+      // Another model with the same points (a copy reshaped by edit or sculpt) becomes a key.
+      const other = scene.getObject(String(req.from_object.object ?? ''))
+      if (!other || other.shape !== 'mesh' || !other.mesh) throw new Error('from_object.object must be another model on the same 3D layer.')
+      if (o.shape !== 'mesh' || !o.mesh) throw new Error(`"${o.name}" is not a model yet: sculpt or edit it once first.`)
+      if (!sameTopology(o.mesh, other.mesh)) throw new Error(`"${other.name}" has different points from "${o.name}", so it can't be one of its shape keys.`)
+      const src = getMesh(other.mesh)!
+      const positions = new Float32Array(src.positions.length), normals = new Float32Array(src.normals.length)
+      const k = [other.size.w / o.size.w, other.size.h / o.size.h, other.size.d / o.size.d]
+      for (let i = 0; i < positions.length; i++) positions[i] = src.positions[i] * k[i % 3]
+      for (let i = 0; i < normals.length; i += 3) {
+        const x = src.normals[i] / k[0], y = src.normals[i + 1] / k[1], z = src.normals[i + 2] / k[2]
+        const l = Math.hypot(x, y, z) || 1
+        normals.set([x / l, y / l, z / l], i)
+      }
+      const name = req.from_object.name?.trim().slice(0, 60) || other.name
+      keys.push({ id: newId('sk'), name, mesh: addMesh({ positions, normals, indices: src.indices }), value: 0 })
+    }
+    sceneEdit(scene, `Shape keys of ${o.name.toLowerCase()}`, () => scene.updateObject(id, { shapeKeys: keys.length ? keys : undefined }))
+    scene.render()
+    return { id, shape_keys: keys.map((k) => ({ id: k.id, name: k.name, value: r2(k.value) })) }
+  },
+
+  /** Adds, changes and removes the constraints of an object or group (one undo step). */
+  setConstraints(id: string, req: ConstraintsRequest): Record<string, unknown> {
+    const scene = allScenes().find((s) => s.hasNode(id))
+    const kind = scene?.nodeKind(id)
+    if (!scene || (kind !== 'object' && kind !== 'group')) throw new Error(`There is no 3D object or group with id "${id}". get_canvas_info lists objects_3d and groups_3d.`)
+    const current = (kind === 'object' ? scene.getObject(id)!.constraints : scene.getGroup(id)!.constraints) ?? []
+    let list = req.clear ? [] : current.map((c) => ({ ...c }))
+    for (const r of req.remove ?? []) {
+      if (!list.some((c) => c.id === r)) throw new Error(`remove: "${r}" is not one of its constraints (${list.map((c) => c.id).join(', ') || 'none'}).`)
+      list = list.filter((c) => c.id !== r)
+    }
+    ;(req.update ?? []).forEach((u, i) => {
+      const at = list.findIndex((c) => c.id === u.id)
+      if (at < 0) throw new Error(`update[${i}].id "${u.id ?? ''}" is not one of its constraints (${list.map((c) => c.id).join(', ') || 'none'}).`)
+      list[at] = constraintPatch(scene, id, u, list[at], `update[${i}]`)
+    })
+    ;(req.add ?? []).forEach((a, i) => list.push(constraintPatch(scene, id, a, null, `add[${i}]`)))
+    if (list.length > 32) throw new Error('At most 32 constraints per object.')
+    const name = (kind === 'object' ? scene.getObject(id)!.name : scene.getGroup(id)!.name).toLowerCase()
+    sceneEdit(scene, `Constraints on ${name}`, () => {
+      const patch = { constraints: list.length ? list : undefined }
+      if (kind === 'object') scene.updateObject(id, patch)
+      else scene.updateGroup(id, patch)
+    })
+    scene.render()
+    return { id, constraints: list.map(constraintOut) }
+  },
+
+  /** Where an object is drawn now (constraints and bones included), canvas pixels. */
+  drawnBox(id: string): { left: number; top: number; right: number; bottom: number } | null {
+    const b = allScenes().find((s) => s.getObject(id))?.projectedBox(id)
+    return b ? { left: r2(b.x), top: r2(b.y), right: r2(b.x + b.w), bottom: r2(b.y + b.h) } : null
+  },
+
+  /** The id of the layer a bone's rig is on. */
+  boneLayer(id: string): string | null {
+    return allScenes().find((s) => s.getBone(id))?.layer.id ?? null
   },
 
   listGroups(): Record<string, unknown>[] {
@@ -819,27 +1480,60 @@ export const threeApi = {
   },
 
   /** Moves the 3D camera of the active 3D layer. Returns the view now in force. */
-  setView(spec: ViewSpec): Record<string, number> {
-    const scene = sceneForLighting()
-    const n = (v: unknown, name: string, lo: number, hi: number): number | undefined => {
-      if (v === undefined) return undefined
-      if (typeof v !== 'number' || !Number.isFinite(v)) throw new Error(`${name} must be a number.`)
-      return Math.max(lo, Math.min(hi, v))
+  setView(spec: ViewSpec): Record<string, unknown> {
+    let scene = sceneForLighting()
+    // Switching cameras: the camera's own layer is the one that changes.
+    if (spec.camera !== undefined) {
+      const id = spec.camera === null || spec.camera === 'none' || spec.camera === '' ? undefined : String(spec.camera)
+      if (id) scene = findCamera(id)
+      if (scene.activeCamera !== id) sceneEdit(scene, id ? `Look through ${scene.getCamera(id)!.name.toLowerCase()}` : 'Look through the layer view', () => scene.useCamera(id))
     }
-    if (spec.reset) scene.resetView()
-    const patch: Partial<ViewState> = {
-      ...(spec.yaw !== undefined ? { yaw: n(spec.yaw, 'yaw', -3600, 3600)! } : {}),
-      ...(spec.pitch !== undefined ? { pitch: n(spec.pitch, 'pitch', -85, 85)! } : {}),
-      ...(spec.zoom !== undefined ? { zoom: n(spec.zoom, 'zoom', 0.05, 20) } : {}),
-      ...(spec.pan_x !== undefined ? { panX: n(spec.pan_x, 'pan_x', -1e5, 1e5) } : {}),
-      ...(spec.pan_y !== undefined ? { panY: n(spec.pan_y, 'pan_y', -1e5, 1e5) } : {}),
-      ...(spec.lens !== undefined ? { lens: n(spec.lens, 'lens', 8, 2000) } : {}),
-      ...(spec.roll !== undefined ? { roll: n(spec.roll, 'roll', -360, 360) } : {})
+    // A camera object's view is part of the scene (undoable); the layer's own view is not.
+    const apply = (): void => {
+      if (spec.reset) scene.resetView()
+      applyViewSpec(scene, undefined, spec)
     }
-    scene.setView(patch)
+    const changes = spec.reset || Object.keys(viewPatchOf(spec)).length || spec.position || spec.target
+    if (changes && scene.activeCamera) sceneEdit(scene, `Move ${scene.getCamera(scene.activeCamera)!.name.toLowerCase()}`, apply)
+    else if (changes) apply()
     scene.render()
     editor.invalidateOverlay()
-    return viewOut(scene.view)
+    return { ...viewOut(scene.view), ...(scene.activeCamera ? { camera: scene.activeCamera } : {}) }
+  },
+
+  /** Adds a camera object to the active 3D layer; it starts as the view shown now. */
+  addCamera(spec: CameraSpec): Record<string, unknown> {
+    const scene = sceneForLighting()
+    let c: CameraData | null = null
+    sceneEdit(scene, 'Add camera', () => {
+      c = scene.addCamera({ name: typeof spec.name === 'string' ? spec.name : undefined })
+      if (spec.reset) scene.setCamera(c.id, { yaw: 0, pitch: 0, zoom: 1, panX: 0, panY: 0, panZ: 0, roll: 0, lens: undefined })
+      applyViewSpec(scene, c.id, spec)
+      if (spec.active) scene.useCamera(c.id)
+    })
+    scene.render()
+    editor.invalidateOverlay()
+    return cameraOut(scene, scene.getCamera(c!.id)!)
+  },
+
+  /** Moves, aims, renames or switches to a camera object. */
+  updateCamera(id: string, spec: CameraSpec): Record<string, unknown> {
+    const scene = findCamera(id)
+    const c = scene.getCamera(id)!
+    sceneEdit(scene, `Edit ${c.name.toLowerCase()}`, () => {
+      if (spec.reset) scene.setCamera(id, { yaw: 0, pitch: 0, zoom: 1, panX: 0, panY: 0, panZ: 0, roll: 0, lens: undefined })
+      applyViewSpec(scene, id, spec)
+      if (typeof spec.name === 'string') scene.setCamera(id, { name: spec.name })
+      if (spec.active === true) scene.useCamera(id)
+      else if (spec.active === false && scene.activeCamera === id) scene.useCamera(undefined)
+    })
+    scene.render()
+    editor.invalidateOverlay()
+    return cameraOut(scene, scene.getCamera(id)!)
+  },
+
+  listCameras(): Record<string, unknown>[] {
+    return allScenes().flatMap((scene) => scene.cameras.map((c) => cameraOut(scene, c)))
   },
 
   /** The active 3D layer's lighting: preset, direction, brightness, canvas shadow and HDRI. */
@@ -896,13 +1590,82 @@ export const threeApi = {
     scene.render()
   },
 
+  /** Puts a look on objects (groups count for every object in them). One undo step per layer. Returns the objects. */
+  async setMaterial(ids: string[], look: LookSpec): Promise<Array<{ id: string; layerId: string } & Object3DSpec>> {
+    if (!ids.length) throw new Error('ids must name at least one object or group.')
+    const byScene = new Map<SceneLayer, Map<string, Partial<ObjectData>>>()
+    for (const id of ids) {
+      const { scene, ids: objs } = objectsNamed(id)
+      let patches = byScene.get(scene)
+      if (!patches) byScene.set(scene, (patches = new Map()))
+      for (const o of objs) {
+        const obj = scene.getObject(o)
+        if (obj && !patches.has(o)) patches.set(o, await lookPatch(obj, look, scene.glassSizeOf(o)))
+        // An occlusion node reads the bake at once: ray trace it first when the core can.
+        const g = patches.get(o)?.material?.nodes
+        if (g && [...g.nodes, ...(g.groups ?? []).flatMap((d) => d.nodes)].some((n) => n.type === 'occlusion')) await primeOcclusion(scene, o)
+      }
+    }
+    const out: Array<{ id: string; layerId: string } & Object3DSpec> = []
+    for (const [scene, patches] of byScene) {
+      sceneEdit(scene, 'Change 3D material', () => {
+        for (const [id, patch] of patches) scene.updateObject(id, patch)
+      })
+      for (const id of patches.keys()) out.push(toSpec(scene.getObject(id)!, scene.layer.id, scene.modifierIssues(id)))
+    }
+    return out
+  },
+
+  /** The material library: built in and saved. */
+  async listMaterials(): Promise<LibraryMaterial[]> {
+    return materialLibrary()
+  },
+
+  /**
+   * Saves a material to the user's library under `name`, from an object's look
+   * or from the fields given. Replaces one saved before under that name.
+   */
+  async saveMaterial(name: string, from: { id?: string } & LookSpec): Promise<LibraryMaterial> {
+    const label = String(name ?? '').trim().slice(0, 60)
+    if (!label) throw new Error('name is required.')
+    const id = label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'material'
+    let look: Partial<ObjectData>
+    if (from.id !== undefined) {
+      const { scene, obj } = findObject(from.id)
+      look = await lookPatch(obj, from, scene.glassSizeOf(obj.id))
+      // Saved glass is in pixels as it shows now; whatever it goes on later takes it at that object's size.
+      if (look.material?.sizeRef) {
+        look.material = { ...look.material }
+        delete look.material.sizeRef
+      }
+      look = { finish: look.finish ?? obj.finish, color: look.color ?? obj.color, material: look.material }
+    } else {
+      const blank = { finish: 'soft-plastic', color: '#ffffff' } as ObjectData
+      look = await lookPatch(blank, { ...from, merge: false })
+    }
+    const entry: LibraryMaterial = { id, label, finish: look.finish ?? 'soft-plastic', ...(look.color ? { color: look.color } : {}), ...(look.material ? { material: look.material } : {}) }
+    const api = window.sxpaint
+    if (!api) throw new Error('Saving materials needs the sxpaint desktop app.')
+    const raw = await api.getMaterials().catch(() => ({}) as Record<string, unknown>)
+    raw[id] = { label: entry.label, finish: entry.finish, color: entry.color, material: entry.material }
+    await api.setMaterials(raw)
+    saved = null
+    return entry
+  },
+
   /** Changes how the active 3D layer is rendered. Returns the settings now in force. */
   setRender(spec: RenderSpec): RenderSettings {
     const scene = sceneForLighting()
-    if (spec.quality !== undefined && spec.quality !== 'standard' && spec.quality !== 'high') throw new Error('quality must be "standard" or "high".')
+    if (spec.quality !== undefined && !RENDER_QUALITIES.some((q) => q.id === spec.quality)) throw new Error('quality must be "standard", "high" or "path".')
     if (spec.view !== undefined && !VIEW_TRANSFORMS.some((v) => v.id === spec.view)) throw new Error(`view must be one of: ${VIEW_TRANSFORMS.map((v) => v.id).join(', ')}.`)
     const { bloom_radius, ...rest } = spec
     const patch: Partial<RenderSettings> = { ...rest, ...(bloom_radius !== undefined ? { bloomRadius: bloom_radius } : {}) }
+    // Switching to path tracing with no sample count asks for a path tracer's, not the high-quality passes' count.
+    if (spec.quality === 'path' && scene.renderSettings.quality !== 'path' && spec.samples === undefined) patch.samples = PATH_SAMPLES
+    // And leaving it goes back to the passes' own count: the two kinds of samples don't compare.
+    if (spec.quality !== undefined && spec.quality !== 'path' && scene.renderSettings.quality === 'path' && spec.samples === undefined) {
+      patch.samples = DEFAULT_RENDER.samples
+    }
     sceneEdit(scene, 'Change 3D render', () => scene.setRender(patch))
     scene.render()
     return { ...scene.renderSettings }
@@ -915,8 +1678,13 @@ export const threeApi = {
   },
 
   /** Finishes every pending high-quality render, so layer canvases hold final pictures. */
-  settle(): void {
-    for (const scene of allScenes()) scene.settle()
+  async settle(): Promise<void> {
+    for (const scene of allScenes()) {
+      await scene.shapesReady()
+      // A path-traced layer needs its studio surroundings before it can finish.
+      if (scene.renderSettings.quality === 'path') await scene.readyPanorama()
+      await scene.settled()
+    }
   },
 
   presets: PRESET_NAMES,
@@ -929,21 +1697,3 @@ export const threeApi = {
   }
 }
 
-/** Saves the active 3D layer as a .glb file through the native save dialog. */
-export async function exportGlbWithDialog(): Promise<void> {
-  try {
-    const scene = activeScene() ?? allScenes()[0]
-    if (!scene) {
-      ui().toast('There is no 3D layer to export. Add a 3D object first.')
-      return
-    }
-    const bytes = await exportGlbFrom(scene)
-    const stem = editor.name.replace(/\.[^.]+$/, '') || 'Untitled'
-    const path = await window.sxpaint?.saveDialog(`${stem}.glb`, [{ name: '3D model (GLB)', extensions: ['glb'] }])
-    if (!path) return
-    await window.sxpaint?.writeFile(path, bytes)
-    ui().toast(`Exported ${path.split(/[\\/]/).pop()}`)
-  } catch (err) {
-    ui().toast(`Couldn't export the 3D model. ${(err as Error).message}`, 'error')
-  }
-}

@@ -1,10 +1,22 @@
+import type { SculptAxis, SculptBrush } from './sculpt'
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 import { editor } from '../engine/editor'
 import { isSceneLayer, SceneLayer } from './scene-layer'
 import type { DoodleEdge, Finish, PrimitiveShape } from './types'
 
-export type ThreeMode = 'select' | 'insert' | 'doodle'
+export type EditPick = 'faces' | 'edges' | 'verts'
+export type ThreeMode = 'select' | 'insert' | 'doodle' | 'paint' | 'edit' | 'sculpt' | 'pose' | 'weights'
+
+export interface SculptToolSettings {
+  brush: SculptBrush
+  radius: number
+  strength: number
+  invert: boolean
+  symmetry: SculptAxis | 'none'
+  /** Dynamic topology edge length in pixels; 0 is off. */
+  detail: number
+}
 
 export interface ThreeToolState {
   mode: ThreeMode
@@ -15,6 +27,23 @@ export interface ThreeToolState {
   selectedId: string | null
   /** More nodes selected alongside it (Shift-click), for grouping. */
   picked: string[]
+  /** Paint mode: the paint layer strokes go on (null: the top stroke layer, or a new one). */
+  paintLayer: string | null
+  /** Paint mode: strokes take paint away. */
+  paintErase: boolean
+  /** Edit mode: what a click picks. An edge is picked by both its ends. */
+  editPick: EditPick
+  /** Edit mode: proportional editing radius in pixels; 0 is off. */
+  editFalloff: number
+  /** Edit mode: how far Extrude, Inset and Push go, in pixels (the panel's Amount, and the E and I keys). */
+  editAmount: number
+  /** Sculpt mode: strokes go into this shape key (by name) instead of the model. */
+  sculptKey: string | null
+  /** Pose mode: the bone picked (its id). */
+  poseBone: string | null
+  sculpt: SculptToolSettings
+  /** The surface check drawn over the view (three/body-tools.ts). */
+  inspect: 'zebra' | 'curvature' | 'bumps' | null
   /** Bumped when scene contents change, so panels re-render. */
   version: number
   set(patch: Partial<Omit<ThreeToolState, 'set' | 'bump'>>): void
@@ -30,6 +59,15 @@ export const useThreeTool = create<ThreeToolState>()(
       finish: 'gloss',
       selectedId: null,
       picked: [],
+      paintLayer: null,
+      paintErase: false,
+      editPick: 'faces',
+      editFalloff: 0,
+      editAmount: 20,
+      sculptKey: null,
+      poseBone: null,
+      inspect: null,
+      sculpt: { brush: 'draw', radius: 40, strength: 0.5, invert: false, symmetry: 'x', detail: 0 },
       version: 0,
       set: (patch) => set(patch),
       bump: () => set((s) => ({ version: s.version + 1 }))
@@ -37,7 +75,7 @@ export const useThreeTool = create<ThreeToolState>()(
     {
       name: 'sxpaint-3d',
       version: 1,
-      partialize: (s) => ({ mode: s.mode, shape: s.shape, edge: s.edge, finish: s.finish })
+      partialize: (s) => ({ mode: s.mode, shape: s.shape, edge: s.edge, finish: s.finish, editPick: s.editPick, editAmount: s.editAmount, sculpt: s.sculpt })
     }
   )
 )

@@ -4,7 +4,7 @@
 
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import {
-  ChevronDown, ChevronLeft, ChevronRight, Download, Eye, EyeOff, Pause, Play, Repeat, Route, SkipBack, SkipForward, Video, X
+  ChevronDown, ChevronLeft, ChevronRight, Download, Eye, EyeOff, Film, Music, Pause, Play, Repeat, Route, SkipBack, SkipForward, Spline, Video, X
 } from 'lucide-react'
 import { editor } from '../engine/editor'
 import type { Layer } from '../engine/layer'
@@ -12,6 +12,7 @@ import { useEditor } from '../hooks/useEditor'
 import { ui, useUi } from '../state/store'
 import { IconButton, Popover, Select, tooltip } from '../ui/kit'
 import { EaseGlyph, EasePicker } from './EasePicker'
+import { GraphView } from './GraphView'
 import { easeLabel } from './easing'
 import { EffectIcon, tipWith } from './icons'
 import {
@@ -19,6 +20,10 @@ import {
   type Effect, type Keyframe, type MotionPath, type PropId
 } from './model'
 import * as M from './motion'
+import { pickSoundtrack, SoundRows, StripRows } from './TimelineAudio'
+import { SequenceRows } from './SequenceView'
+import { deleteSelected, splitAtPlayhead } from './sequence-edit'
+import { useSeqUi } from './sequence-play'
 import './motion.css'
 
 const PAD = 14
@@ -63,7 +68,8 @@ function scrub(e: React.PointerEvent, origin: HTMLElement, scale: Scale): void {
 function Timecode(): ReactNode {
   const time = useMotion((s) => s.time)
   useEditor('motion')
-  const { duration, fps } = editor.motion
+  const { fps } = editor.motion
+  const duration = M.span()
   const frame = Math.round(time * fps)
   const frames = Math.round(duration * fps)
   return (
@@ -117,6 +123,8 @@ function LengthField(): ReactNode {
 function Transport(): ReactNode {
   const playing = useMotion((s) => s.playing)
   const autoKey = useMotion((s) => s.autoKey)
+  const graph = useMotion((s) => s.graph)
+  const seqView = useSeqUi((s) => s.view)
   useEditor('motion')
   const d = editor.motion
   return (
@@ -138,7 +146,7 @@ function Transport(): ReactNode {
       <IconButton label="Next keyframe" shortcut="Alt+." onClick={() => M.jumpKey(1)}>
         <ChevronRight size={16} />
       </IconButton>
-      <IconButton label="Go to end" shortcut="End" onClick={() => { M.pause(); M.setTime(editor.motion.duration) }}>
+      <IconButton label="Go to end" shortcut="End" onClick={() => { M.pause(); M.setTime(M.span()) }}>
         <SkipForward size={15} />
       </IconButton>
       <Timecode />
@@ -175,6 +183,24 @@ function Transport(): ReactNode {
         <span className="motion__rec" aria-hidden />
         Auto-key
       </button>
+      <IconButton
+        label={seqView ? 'Show keyframe rows' : 'Show the sequence: video and audio tracks with clips to cut, trim and join'}
+        pressed={seqView}
+        onClick={() => useSeqUi.setState({ view: !seqView })}
+      >
+        <Film size={15} />
+      </IconButton>
+      <IconButton
+        label={graph ? 'Show keyframe rows' : 'Show curves (graph editor) for the picked layer'}
+        shortcut="Ctrl+Tab"
+        pressed={graph}
+        onClick={() => M.useMotion.setState({ graph: !graph })}
+      >
+        <Spline size={15} />
+      </IconButton>
+      <IconButton label={d.audio ? `Change the soundtrack (${d.audio.name})` : 'Add a soundtrack: it plays along, its beats show here, and exports carry it'} onClick={() => void pickSoundtrack()}>
+        <Music size={15} />
+      </IconButton>
       <span className="motion__spacer" />
       <button type="button" className="btn" onClick={() => ui().openDialog('export-motion')}>
         <Download size={14} />
@@ -473,13 +499,15 @@ function LayerRows({ layer, scale, onEase }: {
     ...(m?.path ? [['Path', m.path] as [string, MotionPath]] : []),
     ...Object.entries(m?.objPaths ?? {}).map(([id, p]) => [`${M.channelInfo(layer, `obj:${id}:x`).label.split(' · ')[0]} path`, p] as [string, MotionPath])
   ]
-  const has = props.length > 0 || effects.length > 0 || paths.length > 0
+  const strips = m?.strips ?? []
+  const has = props.length > 0 || effects.length > 0 || paths.length > 0 || strips.length > 0
   const active = layer.id === editor.activeId
   const times = keyTimes(m)
   const meta: string[] = []
   if (props.length) meta.push(`${props.length} keyed`)
   if (effects.length) meta.push(`${effects.length} ${effects.length === 1 ? 'loop' : 'loops'}`)
   if (paths.length) meta.push(paths.length === 1 ? 'path' : `${paths.length} paths`)
+  if (strips.length) meta.push(strips.length === 1 ? '1 clip' : `${strips.length} clips`)
 
   return (
     <>
@@ -518,6 +546,7 @@ function LayerRows({ layer, scale, onEase }: {
             <PathBand path={p} scale={scale} label={label} />
           </Fragment>
         ))}
+      {!folded && <StripRows layer={layer} scale={scale} />}
       {!folded &&
         props.map((p) => (
           <Fragment key={p}>
@@ -567,6 +596,8 @@ function TimelinePanel(): ReactNode {
   useEditor('layers', 'motion', 'doc', 'history')
   useMotion((s) => s.rev)
   const height = useMotion((s) => s.height)
+  const graph = useMotion((s) => s.graph)
+  const seqView = useSeqUi((s) => s.view)
   const [width, setWidth] = useState(0)
   const ruler = useRef<HTMLDivElement | null>(null)
   const observer = useRef<ResizeObserver | null>(null)
@@ -583,15 +614,28 @@ function TimelinePanel(): ReactNode {
     setWidth(el.clientWidth)
   }
 
-  const scale = makeScale(width, editor.motion.duration)
+  const scale = makeScale(width, M.span())
   const layers = [...editor.layers].reverse()
-  const anyMotion = editor.layers.some((l) => l.motion || l.generator) || !!editor.motion.camera
+  const anyMotion = editor.layers.some((l) => l.motion || l.generator) || !!editor.motion.camera || !!editor.motion.audio
 
   const onKey = (e: React.KeyboardEvent): void => {
+    if (seqView && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      // The Sequence view: S splits, Delete removes (Shift closes the gap), Escape lets go.
+      const picked = useSeqUi.getState().selected
+      if (e.key === 's' || e.key === 'S') splitAtPlayhead()
+      else if ((e.key === 'Delete' || e.key === 'Backspace') && picked.length) deleteSelected(e.shiftKey)
+      else if (e.key === 'Escape' && picked.length) useSeqUi.setState({ selected: [] })
+      else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') M.stepFrame(e.key === 'ArrowLeft' ? -1 : 1)
+      else return
+      e.preventDefault()
+      e.stopPropagation()
+      return
+    }
     const sel = M.useMotion.getState().selected
     if ((e.key === 'Delete' || e.key === 'Backspace') && sel.length) M.deleteKeys()
     else if (e.key === 'Escape' && sel.length) M.selectKeys([])
     else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') M.stepFrame(e.key === 'ArrowLeft' ? -1 : 1)
+    else if (e.key === 'Tab' && (e.ctrlKey || e.metaKey)) M.useMotion.setState({ graph: !M.useMotion.getState().graph })
     else if (e.key === 'a' && (e.ctrlKey || e.metaKey)) {
       M.selectKeys(M.allKeyIds())
     } else return
@@ -615,13 +659,17 @@ function TimelinePanel(): ReactNode {
             scrub(e, ruler.current, scale)
           }}
         >
-          <div className="mo-corner">Layers</div>
+          <div className="mo-corner">{seqView ? 'Sequence' : 'Layers'}</div>
           <Ruler scale={scale} onMeasure={measure} />
-          <CameraRows scale={scale} onEase={(anchor, ids, e) => setEase({ anchor: { current: anchor }, ids, ease: e })} />
-          {layers.map((l) => (
-            <LayerRows key={l.id} layer={l} scale={scale} onEase={(anchor, ids, e) => setEase({ anchor: { current: anchor }, ids, ease: e })} />
-          ))}
-          {!anyMotion && (
+          {seqView && <SequenceRows scale={scale} />}
+          {!seqView && graph && width > 0 && <GraphView scale={scale} height={height - 78} />}
+          {!seqView && !graph && <SoundRows scale={scale} />}
+          {!seqView && !graph && <CameraRows scale={scale} onEase={(anchor, ids, e) => setEase({ anchor: { current: anchor }, ids, ease: e })} />}
+          {!seqView && !graph &&
+            layers.map((l) => (
+              <LayerRows key={l.id} layer={l} scale={scale} onEase={(anchor, ids, e) => setEase({ anchor: { current: anchor }, ids, ease: e })} />
+            ))}
+          {!seqView && !graph && !anyMotion && (
             <div className="mo-empty">
               Pick a layer, then add a loop or an animation in the Motion panel on the right. Or drag the round grip under the layer's artwork to move it, and turn on Auto-key to record the move as keyframes.
             </div>

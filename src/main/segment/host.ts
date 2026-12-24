@@ -4,6 +4,7 @@
 import { app, ipcMain, utilityProcess, type BrowserWindow, type UtilityProcess } from 'electron'
 import { join } from 'node:path'
 import type { SegmentResult } from './engine'
+import { beNice } from '../power'
 import type { WorkerReply, WorkerRequest } from './worker'
 
 const IDLE_MS = 3 * 60 * 1000
@@ -39,6 +40,8 @@ function ensureWorker(getWindow: () => BrowserWindow | null): UtilityProcess {
     serviceName: 'sxpaint segments',
     stdio: 'inherit'
   })
+  // Its process number is there once it runs.
+  child.once('spawn', () => beNice(child))
   child.on('message', (msg: WorkerReply) => {
     if (!job || msg.id !== job.id) return
     if (msg.type === 'progress') {

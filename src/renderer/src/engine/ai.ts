@@ -2,6 +2,7 @@
 // change goes through the editor's history, tagged as AI, so the user can
 // undo anything the AI does.
 
+import { METAL_FINISHES, METALS } from '../three/metals'
 import { create } from 'zustand'
 import type { BridgeRequest, BridgeStatus } from '@shared/ipc'
 import type {
@@ -19,16 +20,40 @@ import {
   baseName, decodeImage, encodeProject, exportImageBytes, formatFromPath, openPath, saveToPath
 } from './io'
 import { FILTERS, applyFilter, removeBackground } from './filters'
-import { threeApi, type LightSpec, type Object3DSpec } from '../three/api'
+import { planRender, runRender, type Render3dSpec } from '../three/render-job'
+import { checkFinish } from '../three/finish-check'
+import { planViews, renderViews, setStudio, type ViewsPlan } from '../three/studio'
+import { getPower, readHardware, setPower, type PowerMode } from '../three/resources'
+import { lastFit } from '../three/texture-fit'
+import { importTool, listAssetsTool, placeAssetTool, planBlenderProcess, planBlenderRender, planExport, planGameVersion, saveAssetTool, sceneById } from '../three/model-tools'
+import { checkPrint } from '../three/print'
+import { threeApi, trimToPixels, type LightSpec, type Object3DSpec, type PhotoSpec, type ViewSpec } from '../three/api'
+import { describeMaterial } from '../three/describe'
+import { rigCall } from '../three/rig-api'
+import { clipsCall } from '../motion/clips'
+import { soundtrackCall } from '../motion/audio'
+import { SequenceInputError, sequenceCall, sequenceInfo } from '../motion/sequence-edit'
+import { physicsCall, physicsInfo } from '../three/physics'
+import { clothCall } from '../three/cloth'
+import { smokeCall } from '../three/smoke'
+import { allScenes } from '../three/state'
+import { bodyApi, loftOut } from '../three/body-tools'
+import { buildObject, type BuildSpec } from '../three/workshop/host'
 import type { ModifierSpec } from '../three/modeling'
+import type { GraphSpec } from '../three/geo/api'
+import { graphOut, listNodes } from '../three/geo/edit'
+import { readyGraph } from '../three/geo/library'
 import { ui, type ShapeKind } from '../state/store'
 import {
   animateCamera, animateLayer, animateLayers, animationVocabulary, contactSheet, exportFrames, exportToPath, frameImage,
   setTimeline, timelineInfo
 } from '../motion/api'
+import { defaultDocMotion } from '../motion/model'
 import { MotionInputError } from '../motion/motion'
+import { characterCall } from '../three/character-api'
 import { pivotOf } from '../motion/render'
 import { exportSidebarToFolder } from '../web/api'
+import { ComponentExportError, exportWebComponent } from '../web/component'
 import { WebExportError } from '../web/sidebar'
 import {
   FxInputError, MATTE_MODES, addGeneratorLayer, bakeGenerator, coerceParams, lookEdit, makeGenerator, setClip, updateGenerator
@@ -663,6 +688,11 @@ function lean3d(o: Listed3D): Record<string, unknown> {
     const r = (v: number): number => Math.round(v * 10) / 10
     out.box = { left: r(o.x - o.width / 2), top: r(o.y - o.height / 2), right: r(o.x + o.width / 2), bottom: r(o.y + o.height / 2) }
   }
+  // Constraints and bones move it from where its data puts it: say where it is drawn.
+  if ((o as { constraints?: unknown[] }).constraints?.length || (o as { skin?: unknown }).skin) {
+    const b = threeApi.drawnBox(o.id)
+    if (b) out.drawn_box = b
+  }
   return out
 }
 
@@ -677,13 +707,20 @@ function canvasInfo(geometry3d = false): Record<string, unknown> {
   let finishes: string[] = []
   let render3d: unknown = null
   let groups3d: unknown[] = []
+  let physics3d: unknown[] = []
   let lights3d: unknown[] = []
+  let cameras3d: unknown[] = []
   let view3d: unknown = null
   let world3d: unknown = null
   try {
     objects3d = threeApi.listObjects().map((o) => shown3d(o, geometry3d))
     groups3d = threeApi.listGroups()
+    physics3d = allScenes().flatMap((s) => {
+      const info = physicsInfo(s)
+      return info ? [{ layer: s.layer.id, ...info }] : []
+    })
     lights3d = threeApi.listLights()
+    cameras3d = threeApi.listCameras()
     view3d = threeApi.viewInfo()
     world3d = threeApi.lightingInfo()
     presets = threeApi.presets
@@ -719,7 +756,9 @@ function canvasInfo(geometry3d = false): Record<string, unknown> {
     filters,
     objects_3d: objects3d,
     groups_3d: groups3d,
+    ...(physics3d.length ? { physics_3d: physics3d } : {}),
     lights_3d: lights3d,
+    ...(cameras3d.length ? { cameras_3d: cameras3d } : {}),
     view_3d: view3d,
     lighting_3d: world3d,
     lighting_presets: presets,
@@ -777,8 +816,85 @@ async function viaMotion<T>(fn: () => T | Promise<T>): Promise<T> {
   }
 }
 
+/** The tiles parameter of unwrap_uv and paint_3d. */
+function tilesOf(v: unknown): number | undefined {
+  if (v === undefined) return undefined
+  const n = num(v, 'tiles')
+  if (![1, 4, 9, 16].includes(n)) fail('tiles must be 1, 4, 9 or 16.')
+  return n
+}
+
+/** Methods a batch can't hold: jobs (they may outlive the call), files that replace the document, and the job tools. */
+const NOT_IN_BATCH = new Set([
+  'batch', 'undo', 'redo', 'get_job', 'cancel_job', 'open_image', 'blender_process', 'blender_render', 'export_3d', 'export_animation', 'export_frames',
+  'export_web_sidebar', 'export_web_component', 'import_3d', 'render_3d', 'render_views', 'simulate', 'cloth', 'smoke', 'game_version_3d', 'character_3d'
+])
+
+/** A string that is exactly "$<step>" or "$<step>.<field>..." stands for that part of an earlier step's answer. */
+const STEP_REF = /^\$(\d+)((?:\.[A-Za-z0-9_]+)*)$/
+
+function resolveRefs(v: unknown, results: unknown[], at: number): unknown {
+  if (typeof v === 'string') {
+    const m = STEP_REF.exec(v)
+    if (!m) return v
+    const i = Number(m[1])
+    if (i >= at) fail(`steps[${at}] refers to "${v}", but step ${i} hasn't run yet: a step can only use earlier ones.`)
+    let out: unknown = results[i]
+    for (const key of m[2].split('.').slice(1)) {
+      if (out === null || typeof out !== 'object' || !(key in (out as Record<string, unknown>))) fail(`steps[${at}] refers to "${v}", but step ${i}'s answer has no ${m[2].slice(1)}.`)
+      out = Array.isArray(out) && /^\d+$/.test(key) ? out[Number(key)] : (out as Record<string, unknown>)[key]
+    }
+    return out
+  }
+  if (Array.isArray(v)) return v.map((x) => resolveRefs(x, results, at))
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([k, x]) => [k, resolveRefs(x, results, at)]))
+  return v
+}
+
 const handlers: Record<string, (p: Params) => unknown | Promise<unknown>> = {
   get_canvas_info: (p) => canvasInfo(p.geometry_3d === true),
+
+  batch: async (p) => {
+    const steps = p.steps
+    if (!Array.isArray(steps) || !steps.length) fail('steps must list at least one { method, params }.')
+    const list = steps as unknown[]
+    if (list.length > 200) fail(`That is ${list.length} steps; a batch holds at most 200.`)
+    list.forEach((raw, i) => {
+      const st = raw as { method?: unknown }
+      if (!raw || typeof raw !== 'object' || typeof st.method !== 'string') fail(`steps[${i}] must be { method, params }.`)
+      const method = st.method as string
+      if (!handlers[method]) fail(`steps[${i}]: unknown method "${method}".`)
+      if (NOT_IN_BATCH.has(method)) fail(`steps[${i}]: ${method} can't go in a batch${method === 'batch' ? '' : ' (it runs as a job or replaces the document); call it on its own'}.`)
+    })
+    const atomic = p.atomic !== false
+    const label = typeof p.label === 'string' && p.label.trim() ? `AI: ${p.label.trim().slice(0, 60)}` : `AI: ${list.length} steps`
+    const results: unknown[] = []
+    const before = editor.history.index
+    let failed: { at: number; method: string; message: string } | null = null
+    await editor.bundle(label, async () => {
+      for (let i = 0; i < list.length; i++) {
+        const st = list[i] as { method: string; params?: unknown }
+        try {
+          const params = resolveRefs(st.params ?? {}, results, i)
+          if (params === null || typeof params !== 'object' || Array.isArray(params)) fail(`steps[${i}].params must be an object.`)
+          results.push((await handlers[st.method](params as Params)) ?? { ok: true })
+        } catch (err) {
+          failed = { at: i, method: st.method, message: err instanceof Error ? err.message : String(err) }
+          return
+        }
+      }
+    })
+    if (failed) {
+      const f = failed as { at: number; method: string; message: string }
+      const changed = editor.history.index > before
+      if (atomic && changed) editor.undo()
+      fail(
+        `steps[${f.at}] (${f.method}) failed: ${f.message} ` +
+          (atomic ? (changed ? 'Nothing was changed: the steps before it were undone.' : 'Nothing was changed.') : `Steps 0 to ${f.at - 1} stay done, as one undo step.`)
+      )
+    }
+    return { steps: results, done: results.length, undo: editor.history.index > before ? `one step, "${label}"` : 'nothing to undo' }
+  },
 
   new_canvas: (p) => {
     const w = Math.round(clamp(num(p.width, 'width'), 1, 8192))
@@ -786,6 +902,15 @@ const handlers: Record<string, (p: Params) => unknown | Promise<unknown>> = {
     const bg = p.background === undefined ? 'white' : String(p.background)
     const fill = bg === 'transparent' ? null : color(bg, 'background')
     // Undoable, unlike File > New: the user's previous picture is one undo away.
+    // The timeline starts afresh too: the last picture's clips, camera and sound belong to it.
+    const from = editor.history.index
+    const was = editor.motion, fresh = defaultDocMotion()
+    const motion = (m: typeof was) => (): void => {
+      editor.motion = m
+      editor.emit('motion')
+    }
+    editor.pushHistory({ label: 'AI: New canvas', bytes: 0, undo: motion(was), redo: motion(fresh) })
+    motion(fresh)()
     editor.structural('AI: New canvas', () => {
       const layer = new Layer(w, h, 'Background')
       if (fill && fill.a > 0) {
@@ -799,6 +924,7 @@ const handlers: Record<string, (p: Params) => unknown | Promise<unknown>> = {
       editor.height = h
       editor.selection = null
     })
+    editor.history.squash(from, 'AI: New canvas')
     editor.setDocInfo(typeof p.name === 'string' && p.name.trim() ? p.name.trim() : 'Untitled', null)
     editor.fitToWindow()
     point({ x: w / 2, y: h / 2 }, 'setting up')
@@ -906,6 +1032,252 @@ const handlers: Record<string, (p: Params) => unknown | Promise<unknown>> = {
       }
       return all
     })
+  },
+
+  unwrap_uv: async (p) => {
+    const id = String(p.id ?? '')
+    if (!id) fail('id is required: the object to unwrap.')
+    try {
+      await threeApi.ready()
+      return await threeApi.unwrapUv(id, { force: p.force === true, size: p.size === undefined ? undefined : num(p.size, 'size'), tiles: tilesOf(p.tiles) })
+    } catch (err) {
+      fail(err instanceof Error ? err.message : String(err))
+    }
+  },
+
+  paint_3d: async (p) => {
+    const id = String(p.id ?? '')
+    if (!id) fail('id is required: the object to paint.')
+    const specs = (p.strokes as (BrushStrokeSpec & { erase?: boolean })[] | undefined) ?? []
+    if (!Array.isArray(specs)) fail('strokes must be an array.')
+    const defBrush = (p.brush as BrushKind | undefined) ?? 'round'
+    const defColor = p.color === undefined ? ui().primary : color(p.color, 'color')
+    const defSize = num(p.size, 'size', 24)
+    const defOpacity = clamp(num(p.opacity, 'opacity', 1), 0, 1)
+    // Each stroke is drawn flat with the 2D brushes, then projected onto the model.
+    const strokes = specs.map((s, i) => {
+      const brush = s.brush ?? defBrush
+      if (!BRUSH_KINDS.includes(brush)) fail(`strokes[${i}].brush "${String(brush)}" is unknown. Use one of: ${BRUSH_KINDS.join(', ')}.`)
+      const style: StrokeStyle = {
+        kind: brush,
+        color: s.color === undefined ? defColor : color(s.color, `strokes[${i}].color`),
+        size: clamp(s.size ?? defSize, 0.5, 800),
+        hardness: 0.8,
+        opacity: clamp(s.opacity ?? defOpacity, 0, 1),
+        pressureSize: true,
+        pressureOpacity: false
+      }
+      const pts = strokePoints(s, i, p.smooth !== false, p.taper !== false)
+      const canvas = document.createElement('canvas')
+      canvas.width = editor.width
+      canvas.height = editor.height
+      const eng = engine()
+      eng.begin(style, pts[0])
+      for (let k = 1; k < pts.length; k++) eng.add(pts[k])
+      eng.end()
+      eng.composite(canvas.getContext('2d')!, style, null)
+      return { canvas, erase: s.erase === true }
+    })
+    try {
+      await threeApi.ready()
+      const out = await threeApi.paint3d(id, {
+        size: p.texture_size === undefined ? undefined : num(p.texture_size, 'texture_size'),
+        tiles: tilesOf(p.tiles),
+        add: p.add as never,
+        update: p.update as never,
+        remove: p.remove as string[] | undefined,
+        order: p.order as string[] | undefined,
+        clear: p.clear as string[] | undefined,
+        target: p.target === undefined ? undefined : String(p.target),
+        unwrap: p.unwrap === true,
+        strokes
+      }, typeof p.label === 'string' && p.label ? p.label : strokes.length ? `Paint on 3D (${strokes.length} stroke${strokes.length === 1 ? '' : 's'})` : 'Paint layers')
+      if (strokes.length) point({ x: num((specs[0].points[0] ?? [0])[0], 'x', 0), y: num((specs[0].points[0] ?? [0, 0])[1], 'y', 0) }, 'painting')
+      return out
+    } catch (err) {
+      fail(err instanceof Error ? err.message : String(err))
+    }
+  },
+
+  edit_mesh: async (p) => {
+    const id = String(p.id ?? '')
+    if (!id) fail('id is required: the object to edit.')
+    const ops = p.ops as { op?: unknown }[] | undefined
+    if (!Array.isArray(ops) || !ops.length) fail('ops is required: a list of edits, such as [{ "op": "select", "facing": "up" }, { "op": "extrude", "distance": 40 }].')
+    ops.forEach((o, i) => {
+      if (!o || typeof o !== 'object' || typeof o.op !== 'string') fail(`ops[${i}] needs an "op".`)
+    })
+    try {
+      await threeApi.ready()
+      const out = await threeApi.editMesh(id, ops as never, typeof p.label === 'string' && p.label ? p.label : `Edit mesh (${ops.map((o) => o.op).filter((o) => o !== 'select').join(', ') || 'select'})`)
+      return out
+    } catch (err) {
+      fail(err instanceof Error ? err.message : String(err))
+    }
+  },
+
+  shape_keys_3d: (p) => {
+    const id = String(p.id ?? '')
+    if (!id) fail('id is required: the model.')
+    try {
+      return threeApi.setShapeKeys(id, p as never)
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : String(e))
+    }
+  },
+
+  soundtrack: async (p) => {
+    try {
+      return await soundtrackCall(p as never)
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : String(e))
+    }
+  },
+
+  edit_sequence: async (p) => {
+    try {
+      return await sequenceCall(p)
+    } catch (e) {
+      if (e instanceof SequenceInputError || e instanceof MotionInputError) fail(e.message)
+      throw e
+    }
+  },
+
+  get_sequence: async (p) => {
+    try {
+      return await sequenceInfo(p)
+    } catch (e) {
+      if (e instanceof SequenceInputError) fail(e.message)
+      throw e
+    }
+  },
+
+  clips_3d: async (p) => {
+    const bvh = p.import_bvh as Record<string, unknown> | undefined
+    if (bvh && typeof bvh.path === 'string' && bvh.text === undefined) {
+      const api = window.sxpaint
+      if (!api) fail('Reading a BVH file needs the sxpaint desktop app.')
+      if (!/\.bvh$/i.test(bvh.path)) fail('import_bvh.path should be a .bvh file.')
+      const file = await api!.readFile(bvh.path)
+      if (!file) fail(`Couldn't read ${bvh.path}. Check that the file exists.`)
+      if (file!.data.byteLength > 64 * 1024 * 1024) fail('That BVH file is over 64 MB.')
+      p = { ...p, import_bvh: { ...bvh, text: new TextDecoder().decode(file!.data) } }
+    }
+    try {
+      return clipsCall(p as never)
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : String(e))
+    }
+  },
+
+  rig_3d: (p) => {
+    try {
+      const out = rigCall(p as never) as { bones?: { now?: { head: number[] } }[] }
+      const at = out.bones?.[0]?.now?.head
+      if (at) point({ x: at[0], y: at[1] }, 'rigging')
+      return out
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : String(e))
+    }
+  },
+
+  simulate: async (p) => {
+    await threeApi.ready()
+    return asJob('simulate', p, async (job) => {
+      try {
+        const out = await physicsCall(p as never, { signal: job.signal, progress: job.progress })
+        if (out.baked) ui().toast(`${clientLabel} simulated ${(out.bodies as { active: number }).active} bodies over ${out.frames} frames`, 'ai')
+        return out
+      } catch (e) {
+        if (e instanceof DOMException && e.name === 'AbortError') throw e
+        return fail(e instanceof Error ? e.message : String(e))
+      }
+    })
+  },
+
+  cloth: async (p) => {
+    await threeApi.ready()
+    return asJob('cloth', p, async (job) => {
+      try {
+        const out = await clothCall(p as never, { signal: job.signal, progress: job.progress })
+        if (out.frames) ui().toast(`${clientLabel} simulated ${out.kind === 'soft' ? 'a soft body' : 'cloth'} over ${out.frames} frames`, 'ai')
+        return out
+      } catch (e) {
+        if (e instanceof DOMException && e.name === 'AbortError') throw e
+        return fail(e instanceof Error ? e.message : String(e))
+      }
+    })
+  },
+
+  smoke: async (p) => {
+    await threeApi.ready()
+    try {
+      const out = await smokeCall(p as never)
+      if (out.preset) ui().toast(`${clientLabel} added ${out.kind === 'fire' ? 'fire' : 'smoke'} (${out.preset})`, 'ai')
+      return out
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : String(e))
+    }
+  },
+
+  constrain_3d: (p) => {
+    const id = String(p.id ?? '')
+    if (!id) fail('id is required: the object or group to constrain.')
+    if (!p.add && !p.update && !p.remove && p.clear !== true) fail('Nothing to do: give add, update, remove or clear.')
+    try {
+      return threeApi.setConstraints(id, p as never)
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : String(e))
+    }
+  },
+
+  sculpt_3d: async (p) => {
+    const id = String(p.id ?? '')
+    if (!id) fail('id is required: the object to sculpt.')
+    const strokes = p.strokes as { points: number[][] }[] | undefined
+    if (!Array.isArray(strokes) || !strokes.length) fail('strokes is required: [{ "points": [[x, y], [x, y, pressure], …] }] in canvas pixels.')
+    try {
+      await threeApi.ready()
+      const out = threeApi.sculpt3d(id, {
+        brush: String(p.brush ?? 'draw') as never,
+        strokes,
+        radius: p.radius === undefined ? undefined : num(p.radius, 'radius'),
+        strength: p.strength === undefined ? undefined : num(p.strength, 'strength'),
+        invert: p.invert === true,
+        symmetry: p.symmetry === undefined ? 'x' : (p.symmetry as never),
+        detail: p.detail === undefined ? undefined : num(p.detail, 'detail'),
+        frontOnly: p.front_only === true,
+        ...(typeof p.shape_key === 'string' && p.shape_key.trim() ? { shapeKey: p.shape_key } : {})
+      })
+      const first = strokes[0].points?.[0]
+      if (first) point({ x: num(first[0], 'x', 0), y: num(first[1], 'y', 0) }, 'sculpting')
+      return out
+    } catch (err) {
+      fail(err instanceof Error ? err.message : String(err))
+    }
+  },
+
+  bake_3d: async (p) => {
+    const id = String(p.id ?? '')
+    if (!id) fail('id is required: the object to bake.')
+    try {
+      await threeApi.ready()
+      const out = await threeApi.bake3d(id, {
+        occlusion: p.occlusion === true,
+        flatten: p.flatten !== false,
+        folder: p.folder === undefined ? undefined : String(p.folder),
+        maps: p.maps as string[] | undefined,
+        rays: p.rays === undefined ? undefined : num(p.rays, 'rays'),
+        neighbours: p.neighbours === true,
+        from: p.from === undefined ? undefined : String(p.from),
+        cage: p.cage === undefined ? undefined : num(p.cage, 'cage'),
+        hideFrom: p.hide_from !== false
+      })
+      ui().toast(`${clientLabel} baked ${out.pictures.length ? out.pictures.join(', ') : 'maps'}`, 'ai')
+      return out
+    } catch (err) {
+      fail(err instanceof Error ? err.message : String(err))
+    }
   },
 
   draw_text: async (p) => {
@@ -1113,6 +1485,20 @@ const handlers: Record<string, (p: Params) => unknown | Promise<unknown>> = {
   },
 
   add_3d_object: async (p) => {
+    if (p.card !== undefined) {
+      const c = (typeof p.card === 'string' ? { layer: p.card } : p.card ?? {}) as { layer?: unknown; hide_layer?: unknown }
+      if (c.layer === undefined) fail('card needs layer: the 2D layer (id or name) to stand in 3D.')
+      const layer = resolveLayer(c.layer)
+      const n = (k: string): number | undefined => (p[k] === undefined ? undefined : num(p[k], k))
+      const made = await threeApi.addCard({
+        layer, x: n('x'), y: n('y'), z: n('z'), finish: typeof p.finish === 'string' ? p.finish : undefined,
+        name: typeof p.name === 'string' ? p.name : undefined, hideLayer: c.hide_layer !== false,
+        rotation: p.rotation && typeof p.rotation === 'object' ? (p.rotation as { x?: number; y?: number; z?: number }) : undefined
+      })
+      point({ x: made.box.x + made.box.w / 2, y: made.box.y + made.box.h / 2 }, 'sculpting')
+      const obj = threeApi.listObjects().find((o) => o.id === made.id)
+      return { id: made.id, kind: 'object', card: { layer: layer.id, hidden: c.hide_layer !== false, box: made.box }, ...(obj ? { name: obj.name, x: obj.x, y: obj.y, z: obj.z, width: obj.width, height: obj.height } : {}) }
+    }
     if (p.text !== undefined || p.svg !== undefined || p.image !== undefined) {
       const x = num(p.x, 'x'), y = num(p.y, 'y')
       const n = (k: string): number | undefined => (p[k] === undefined ? undefined : num(p[k], k))
@@ -1158,6 +1544,7 @@ const handlers: Record<string, (p: Params) => unknown | Promise<unknown>> = {
       return threeApi.updateGroup(id, {
         x: n('x'), y: n('y'), z: n('z'), scale: n('scale'),
         rotation: p.rotation as { x?: number; y?: number; z?: number } | undefined,
+        pivot: pivotParam(p.pivot),
         visible: typeof p.visible === 'boolean' ? p.visible : undefined,
         locked: typeof p.locked === 'boolean' ? p.locked : undefined,
         name: typeof p.name === 'string' ? p.name : undefined,
@@ -1165,7 +1552,10 @@ const handlers: Record<string, (p: Params) => unknown | Promise<unknown>> = {
       })
     }
     if (threeApi.listLights().some((l) => l.id === id)) fail(`"${id}" is a light: change it with update_3d_light.`)
+    if (threeApi.listCameras().some((c) => c.id === id)) fail(`"${id}" is a camera: change it with update_3d_camera.`)
     const patch = spec3d(p, false)
+    const pivot = pivotParam(p.pivot)
+    if (pivot !== undefined) patch.pivot = pivot
     threeApi.updateObject(id, patch)
     const obj = threeApi.listObjects().find((o) => o.id === id)
     if (obj) point({ x: obj.x, y: obj.y }, 'sculpting')
@@ -1182,11 +1572,178 @@ const handlers: Record<string, (p: Params) => unknown | Promise<unknown>> = {
     return obj ? shown3d(obj, p.geometry) : { id }
   },
 
+  surface_3d: async (p) => {
+    const id = p.id === undefined ? undefined : String(p.id)
+    try {
+      const spec = {
+        curves: p.curves, guides: p.guides, closed: p.closed, loop: p.loop, straight: p.straight, caps: p.caps, flip: p.flip,
+        thickness: p.thickness, detail: p.detail, mirror: p.mirror, setPoints: p.set_points
+      }
+      for (const k of Object.keys(spec) as (keyof typeof spec)[]) if (spec[k] === undefined) delete spec[k]
+      const { thickness: _t, closed: _c, ...look } = spec3d(p, false)
+      const made = threeApi.surface(id, spec as never, look)
+      const obj = threeApi.listObjects().find((o) => o.id === made.id)
+      if (!obj) return made
+      point({ x: obj.x, y: obj.y }, 'sculpting')
+      const scene = allScenes().find((s) => s.getObject(made.id))!
+      return { ...shown3d(obj, p.geometry), ...(p.geometry === true ? { surface_curves: loftOut(scene.getObject(made.id)!) } : {}), ...(made.notes.length ? { notes: made.notes } : {}) }
+    } catch (err) {
+      return fail(err instanceof Error ? err.message : String(err))
+    }
+  },
+
+  build_3d: async (p) => {
+    try {
+      const spec: BuildSpec = {}
+      for (const k of ['id', 'code', 'name'] as const) if (p[k] !== undefined) spec[k] = String(p[k])
+      for (const k of ['x', 'y', 'z', 'size', 'seed', 'soft_edges'] as const) if (p[k] !== undefined) spec[k] = num(p[k], k)
+      if (p.sizes && typeof p.sizes === 'object') spec.sizes = p.sizes as Record<string, number>
+      if (p.fonts && typeof p.fonts === 'object') spec.fonts = p.fonts as Record<string, string>
+      if (p.shuffle === true) spec.seed = 1 + Math.floor(Math.random() * 99999)
+      if (p.read === true) {
+        const g = allScenes().flatMap((s) => s.groups).find((x) => x.id === spec.id)
+        if (!g?.build) return fail('read needs the id of a group made by build_3d.')
+        return { id: g.id, name: g.name, code: g.build.code, sizes: g.build.sizes, seed: g.build.seed, fonts: g.build.fonts }
+      }
+      const out = await buildObject(spec)
+      return { ...out, notes: out.notes.length ? out.notes : undefined, warnings: out.warnings.length ? out.warnings : undefined }
+    } catch (err) {
+      return fail(err instanceof Error ? err.message : String(err))
+    }
+  },
+
+  set_studio: async (p) => {
+    await threeApi.ready()
+    try {
+      const n = (k: string): number | undefined => (p[k] === undefined ? undefined : num(p[k], k)), b = (k: string): boolean | undefined => (typeof p[k] === 'boolean' ? (p[k] as boolean) : undefined)
+      return setStudio({
+        layer: p.layer_id === undefined ? undefined : String(p.layer_id), kind: p.kind as never, seed: p.shuffle === true ? 1 + Math.floor(Math.random() * 99999) : n('seed'),
+        accent: p.accent === undefined ? undefined : toHex(color(p.accent, 'accent')), turn: n('turn'), boxes: p.boxes, exposure: n('exposure'), floor: b('floor'), wall: b('wall'), cameras: b('cameras')
+      })
+    } catch (err) {
+      return fail(err instanceof Error ? err.message : String(err))
+    }
+  },
+
+  check_finish: async (p) => {
+    try {
+      await threeApi.ready()
+      return await checkFinish({ layer: p.layer_id === undefined ? undefined : String(p.layer_id), triangles: p.triangles === undefined ? undefined : num(p.triangles, 'triangles') })
+    } catch (err) {
+      return fail(err instanceof Error ? err.message : String(err))
+    }
+  },
+
+  render_views: async (p) => {
+    let plan: ViewsPlan
+    try {
+      await threeApi.ready()
+      const n = (k: string, lo: number, hi: number): number | undefined => (p[k] === undefined ? undefined : clamp(num(p[k], k), lo, hi))
+      plan = planViews({
+        layer: p.layer_id === undefined ? undefined : String(p.layer_id), views: Array.isArray(p.views) ? (p.views as never) : undefined, width: n('width', 160, 2560), samples: n('samples', 8, 1024),
+        engine: p.engine === 'standard' ? 'standard' : 'path', columns: n('columns', 1, 8), labels: p.labels !== false
+      })
+    } catch (err) {
+      return fail(err instanceof Error ? err.message : String(err))
+    }
+    return asJob('render_views', p, async (job) => {
+      point({ x: editor.width / 2, y: editor.height / 2 }, 'rendering')
+      const { sheet, ...rest } = await renderViews(plan, job)
+      const blob = await new Promise<Blob | null>((done) => sheet.toBlob(done, 'image/png'))
+      if (!blob) throw new Error('Could not encode the sheet as PNG.')
+      const bytes = new Uint8Array(await blob.arrayBuffer())
+      if (p.file !== undefined) {
+        if (!window.sxpaint) throw new Error('Saving needs the sxpaint desktop app.')
+        await window.sxpaint.writeFile(String(p.file), bytes)
+      }
+      let bin = ''
+      for (let i = 0; i < bytes.length; i += 32768) bin += String.fromCharCode(...bytes.subarray(i, i + 32768))
+      return { ...rest, width: sheet.width, height: sheet.height, ...(p.file !== undefined ? { file: String(p.file) } : {}), picture: btoa(bin) }
+    })
+  },
+
+  cut_panel: async (p) => {
+    const id = String(p.id ?? '')
+    if (!id) fail('id is required: the body to cut.')
+    try {
+      await threeApi.ready()
+      const hex = (v: unknown, field: string): string | undefined => (v === undefined ? undefined : toHex(color(v, field)))
+      const out = bodyApi.cutPanel(id, {
+        outline: p.outline as never, outlineObject: p.outline_object === undefined ? undefined : String(p.outline_object), from: p.from as never,
+        name: typeof p.name === 'string' ? p.name : undefined, gap: p.gap as number, corner: p.corner as number, edge: p.edge as number,
+        thickness: p.thickness as number, lip: p.lip as number, bay: p.bay as number, bayColor: hex(p.bay_color, 'bay_color'),
+        innerColor: hex(p.inner_color, 'inner_color'), innerFinish: p.inner_finish as never, cell: p.cell as number, hinge: p.hinge as never,
+        opened: p.opened as number, mirror: p.mirror as never
+      })
+      const obj = threeApi.listObjects().find((o) => o.id === out.panels[0].panel)
+      if (obj) point({ x: obj.x, y: obj.y }, 'sculpting')
+      return { ...out, notes: out.notes.length ? out.notes : undefined }
+    } catch (err) {
+      return fail(err instanceof Error ? err.message : String(err))
+    }
+  },
+
+  check_surface: async (p) => {
+    try {
+      await threeApi.ready()
+      const ids = Array.isArray(p.ids) ? (p.ids as unknown[]).map(String) : p.id !== undefined ? [String(p.id)] : undefined
+      const out = bodyApi.checkSurface(ids, { limit: p.limit === undefined ? undefined : num(p.limit, 'limit'), most: p.most === undefined ? undefined : num(p.most, 'most') })
+      if (p.picture === undefined) return out
+      const src = bodyApi.picture(p.picture as never, ids?.length === 1 ? ids[0] : null)
+      const k = Math.min(1, clamp(num(p.max_size, 'max_size', 1024), 64, 2048) / Math.max(src.width, src.height))
+      const pic = createCanvas(Math.max(1, Math.round(src.width * k)), Math.max(1, Math.round(src.height * k)))
+      const c = ctx2d(pic)
+      c.fillStyle = '#ffffff'
+      c.fillRect(0, 0, pic.width, pic.height)
+      c.imageSmoothingQuality = 'high'
+      c.drawImage(src, 0, 0, pic.width, pic.height)
+      return { ...out, picture: pic.toDataURL('image/png').replace(/^data:image\/png;base64,/, '') }
+    } catch (err) {
+      return fail(err instanceof Error ? err.message : String(err))
+    }
+  },
+
   add_modifier: async (p) => {
     const id = String(p.id ?? '')
     if (!id) fail('id is required: the object the modifier goes on.')
     if (p.kind === undefined && p.recipe === undefined) fail('Give kind (a modifier) or recipe (coin-edge, engrave, emboss).')
     return threeApi.addModifier(id, modifierSpec(p))
+  },
+
+  geometry_nodes: async (p) => {
+    await threeApi.ready()
+    try {
+      const { id: _i, graph: _g, inputs: _n, size: _s, ...rest } = p
+      const spec: GraphSpec = {}
+      for (const k of ['id', 'step', 'ready'] as const) if (p[k] !== undefined) spec[k] = String(p[k])
+      for (const k of ['own', 'remove', 'on', 'real'] as const) if (typeof p[k] === 'boolean') spec[k] = p[k] as boolean
+      if (p.graph !== undefined) spec.graph = p.graph
+      if (Array.isArray(p.ops)) spec.ops = p.ops as GraphSpec['ops']
+      if (p.inputs && typeof p.inputs === 'object') spec.inputs = p.inputs as Record<string, unknown>
+      if (p.size !== undefined) spec.size = num(p.size, 'size')
+      if (!spec.id && spec.graph === undefined && !spec.ready && !spec.ops) fail('Give graph (nodes and links), ready (a ready-made graph) or ops. With id it goes on that object; without, it makes a new one.')
+      const at = Object.fromEntries((['x', 'y', 'z'] as const).filter((k) => p[k] !== undefined).map((k) => [k, num(p[k], k)]))
+      const out = await threeApi.geometryNodes(spec, at, spec.id ? {} : spec3d({ ...rest, x: at.x ?? 0, y: at.y ?? 0 }, false))
+      const obj = threeApi.listObjects().find((o) => o.id === out.id)
+      if (obj) point({ x: obj.x, y: obj.y }, 'sculpting')
+      return obj && !spec.id ? { ...out, x: Math.round(obj.x), y: Math.round(obj.y), name: obj.name } : out
+    } catch (err) {
+      return fail(err instanceof Error ? err.message : String(err))
+    }
+  },
+
+  explain_geometry: async (p) => {
+    if (!p.id) fail('id is required: the object whose graph to explain.')
+    try {
+      return await threeApi.explainGraph(String(p.id), p.step === undefined ? undefined : String(p.step), p.node === undefined ? undefined : String(p.node))
+    } catch (err) {
+      return fail(err instanceof Error ? err.message : String(err))
+    }
+  },
+
+  list_geometry_nodes: (p) => {
+    if (p.ready) return { id: String(p.ready), graph: graphOut(readyGraph(String(p.ready))) }
+    return listNodes(p.find === undefined ? undefined : String(p.find))
   },
 
   update_modifier: (p) => {
@@ -1234,11 +1791,20 @@ const handlers: Record<string, (p: Params) => unknown | Promise<unknown>> = {
   },
 
   set_3d_view: (p) => {
-    const n = (k: string): number | undefined => (p[k] === undefined ? undefined : num(p[k], k))
     return threeApi.setView({
-      yaw: n('yaw'), pitch: n('pitch'), zoom: n('zoom'), pan_x: n('pan_x'), pan_y: n('pan_y'), lens: n('lens'), roll: n('roll'),
-      reset: p.reset === true
+      ...viewParams(p),
+      ...(p.camera !== undefined ? { camera: p.camera === null ? null : String(p.camera) } : {})
     })
+  },
+
+  add_3d_camera: (p) => {
+    return threeApi.addCamera({ ...viewParams(p), name: typeof p.name === 'string' ? p.name : undefined, active: p.active === true })
+  },
+
+  update_3d_camera: (p) => {
+    const id = String(p.id ?? '')
+    if (!id) fail('id is required. get_canvas_info lists cameras_3d.')
+    return threeApi.updateCamera(id, { ...viewParams(p), name: typeof p.name === 'string' ? p.name : undefined, active: typeof p.active === 'boolean' ? p.active : undefined })
   },
 
   set_3d_lighting: async (p) => {
@@ -1271,16 +1837,264 @@ const handlers: Record<string, (p: Params) => unknown | Promise<unknown>> = {
   set_3d_render: (p) => {
     const n = (key: string): number | undefined => (p[key] === undefined ? undefined : num(p[key], key))
     return threeApi.setRender({
-      quality: p.quality === undefined ? undefined : (String(p.quality) as 'standard' | 'high'),
+      quality: p.quality === undefined ? undefined : (String(p.quality) as 'standard' | 'high' | 'path'),
       samples: n('samples'),
+      bounces: n('bounces'),
+      denoise: typeof p.denoise === 'boolean' ? p.denoise : undefined,
       contact: n('contact'),
       softness: n('softness'),
       shadow: n('shadow'),
       bloom: n('bloom'),
       bloom_radius: n('bloom_radius'),
-      view: p.view === undefined ? undefined : (String(p.view) as 'neutral' | 'agx' | 'standard'),
+      view: p.view === undefined ? undefined : (String(p.view) as 'neutral' | 'agx' | 'agx-contrast' | 'standard'),
       exposure: n('exposure')
     })
+  },
+
+  set_material: async (p) => {
+    const ids = Array.isArray(p.ids) ? (p.ids as unknown[]).map(String) : p.id !== undefined ? [String(p.id)] : []
+    if (!ids.length) fail('ids is required: the objects or groups to put the material on.')
+    if (p.preset === undefined && p.finish === undefined && p.color === undefined && p.material === undefined && p.describe === undefined && p.photo === undefined && p.photo_layer === undefined) {
+      fail('Give a preset, a finish, a color, material settings, describe (words) or a photo.')
+    }
+    if (p.photo !== undefined && p.photo_layer !== undefined) fail('Give photo (a file) or photo_layer, not both.')
+    try {
+      let photo: PhotoSpec | undefined
+      if (p.photo !== undefined || p.photo_layer !== undefined) {
+        const opt = (v: unknown, field: string): number | undefined => (v === undefined ? undefined : num(v, field))
+        photo = { repeat: opt(p.photo_repeat, 'photo_repeat'), flatten: opt(p.photo_flatten, 'photo_flatten'), bump: opt(p.photo_bump, 'photo_bump') }
+        if (p.photo !== undefined) photo.file = String(p.photo)
+        else {
+          const layer = resolveLayer(p.photo_layer)
+          if (layer.kind === '3d') fail(`${layer.name} is a 3D layer; photo_layer takes a 2D layer with a picture on it.`)
+          const cut = trimToPixels(layer.canvas)
+          if (!cut) fail(`${layer.name} is empty.`)
+          photo.canvas = cut!.canvas
+        }
+      }
+      const describe = p.describe === undefined ? undefined : String(p.describe).slice(0, 300)
+      const objects = await threeApi.setMaterial(ids, {
+        preset: p.preset === undefined ? undefined : String(p.preset),
+        describe,
+        finish: p.finish === undefined ? undefined : String(p.finish),
+        color: p.color === undefined ? undefined : String(p.color),
+        material: p.material === null ? null : (p.material as Record<string, unknown> | undefined),
+        photo,
+        merge: p.merge !== false
+      })
+      // What the words were taken to mean, so the caller can say what was ignored.
+      const words = describe !== undefined ? describeMaterial(describe, await threeApi.listMaterials()) : undefined
+      return {
+        objects: objects.map((o) => ({ id: o.id, name: o.name, finish: o.finish, color: o.color, ...(o.material ? { material: o.material } : {}) })),
+        ...(words ? { described: { ...(words.base ? { from: words.base } : {}), understood: words.understood, ignored: words.ignored } } : {})
+      }
+    } catch (err) {
+      fail(err instanceof Error ? err.message : String(err))
+    }
+  },
+
+  save_material: async (p) => {
+    try {
+      if (p.list === true) {
+        const lib = await threeApi.listMaterials()
+        // Metals come by name only, in their groups: each is a colour and one of the finishes.
+        const metals: Record<string, string[]> = {}
+        for (const m of METALS) (metals[m.group] ??= []).push(m.id)
+        return { metals, metal_finishes: METAL_FINISHES.map((f) => `${f.id}: ${f.hint}`), materials: lib.filter((m) => !m.builtIn || !METALS.some((x) => x.id === m.id)).map((m) => ({ id: m.id, label: m.label, finish: m.finish, ...(m.color ? { color: m.color } : {}), ...(m.material ? { material: m.material } : {}), ...(m.builtIn ? { built_in: true } : {}) })) }
+      }
+      const m = await threeApi.saveMaterial(String(p.name ?? ''), {
+        id: p.id === undefined ? undefined : String(p.id),
+        preset: p.preset === undefined ? undefined : String(p.preset),
+        finish: p.finish === undefined ? undefined : String(p.finish),
+        color: p.color === undefined ? undefined : String(p.color),
+        material: p.material as Record<string, unknown> | undefined
+      })
+      ui().toast(`${clientLabel} saved the material ${m.label}`, 'ai')
+      return { saved: m }
+    } catch (err) {
+      fail(err instanceof Error ? err.message : String(err))
+    }
+  },
+
+  render_3d: async (p) => {
+    const denoiserOf = (v: unknown): Render3dSpec['denoiser'] => {
+      if (v === 'auto' || v === 'oidn' || v === 'built-in') return v
+      throw new Error('denoiser must be one of: auto, oidn, built-in.')
+    }
+    const who = clientLabel
+    const spec: Render3dSpec = {
+      layer: p.layer_id === undefined ? undefined : String(p.layer_id),
+      engine: p.engine === undefined ? undefined : (String(p.engine) as Render3dSpec['engine']),
+      samples: p.samples === undefined ? undefined : clamp(num(p.samples, 'samples'), 8, 4096),
+      bounces: p.bounces === undefined ? undefined : clamp(num(p.bounces, 'bounces'), 1, 16),
+      denoise: typeof p.denoise === 'boolean' ? p.denoise : undefined,
+      denoiser: p.denoiser === undefined ? undefined : denoiserOf(p.denoiser),
+      passes: Array.isArray(p.passes) ? (p.passes as unknown[]).map(String) : undefined,
+      region: p.region as Render3dSpec['region'],
+      variants: p.variants as Render3dSpec['variants'],
+      folder: p.folder === undefined ? undefined : String(p.folder),
+      layers: p.layers !== false,
+      ...(p.time !== undefined ? { time: num(p.time, 'time') } : {})
+    }
+    let plan: Awaited<ReturnType<typeof planRender>>
+    try {
+      await threeApi.ready()
+      plan = await planRender(spec)
+    } catch (err) {
+      fail(err instanceof Error ? err.message : String(err))
+    }
+    return asJob('render_3d', p, async (job) => {
+      point({ x: editor.width / 2, y: editor.height / 2 }, 'rendering')
+      const result = await runRender(spec, plan!, job)
+      // What had to be made smaller than the picture asked for, so the caller can say so or give it more room.
+      const reduced: Record<string, unknown>[] = plan!.scene.objects.flatMap((o) => {
+        const r = plan!.scene.raisedInfo(o.id)
+        return r?.reduced ? [{ what: 'raised detail', object: o.id, asked_face_px: r.asked, used_face_px: r.used, triangles: r.triangles }] : []
+      })
+      // The path tracer's own fit; the other engines take textures as they are.
+      if (lastFit && plan!.settings.quality === 'path') {
+        reduced.push({ what: 'textures', pictures: lastFit.pictures, asked_px: lastFit.asked, used_px: lastFit.used })
+      }
+      if (reduced.length) Object.assign(result, { reduced })
+      ui().toast(`${who} rendered ${result.outputs.length} picture${result.outputs.length === 1 ? '' : 's'} in ${result.seconds} s`, 'ai')
+      return result
+    })
+  },
+
+  power_3d: async (p) => {
+    if (p.mode !== undefined) {
+      const mode = String(p.mode) as PowerMode
+      if (!['gentle', 'balanced', 'full'].includes(mode)) fail('mode must be one of: gentle, balanced, full.')
+      const was = getPower().mode
+      await setPower(mode)
+      if (mode !== was) ui().toast(`${clientLabel} set 3D power to ${mode}`, 'ai')
+    }
+    // What other programs hold of the graphics card changes all the time.
+    await readHardware(1000)
+    const { mode, limits, hardware, usedMB } = getPower()
+    return {
+      mode,
+      hardware: {
+        graphics_card: hardware.gpu, video_memory_mb: hardware.videoTotalMB, video_memory_free_mb: hardware.videoFreeMB,
+        processor: hardware.cpu, threads: hardware.threads, memory_mb: hardware.memoryMB, memory_free_mb: hardware.freeMemoryMB
+      },
+      limits: {
+        video_memory_mb: limits.videoMB, largest_texture: limits.maxTexture, raised_detail_triangles: limits.maxTriangles,
+        processor_threads: limits.cpuThreads, graphics_slice_ms: limits.gpuSliceMs, graphics_rest: limits.gpuRest
+      },
+      video_memory_used_mb: usedMB
+    }
+  },
+
+  import_3d: async (p) => {
+    await threeApi.ready()
+    return asJob('import_3d', p, async () => {
+      const out = await importTool(p)
+      ui().toast(`${clientLabel} imported ${(out as { name: string }).name}`, 'ai')
+      return out
+    })
+  },
+
+  export_3d: async (p) => {
+    let run: () => Promise<unknown>
+    try {
+      run = planExport(p)
+    } catch (err) {
+      fail(err instanceof Error ? err.message : String(err))
+    }
+    return asJob('export_3d', p, async () => {
+      const out = (await run!()) as { files: string[] }
+      ui().toast(`${clientLabel} exported ${out.files[0].split(/[\\/]/).pop()}`, 'ai')
+      return out
+    })
+  },
+
+  game_version_3d: async (p) => {
+    await threeApi.ready()
+    let run: ReturnType<typeof planGameVersion>
+    try {
+      run = planGameVersion(p)
+    } catch (err) {
+      fail(err instanceof Error ? err.message : String(err))
+    }
+    return asJob('game_version_3d', p, async (job) => {
+      const out = (await run!({ progress: (s) => job.progress(s) })) as { triangles: { from: number; to: number } }
+      ui().toast(`${clientLabel} made a game version: ${out.triangles.from.toLocaleString('en')} to ${out.triangles.to.toLocaleString('en')} triangles`, 'ai')
+      return out
+    })
+  },
+
+  character_3d: async (p) => {
+    await threeApi.ready()
+    return asJob('character_3d', p, async () => {
+      try {
+        return characterCall(p as never)
+      } catch (err) {
+        return fail(err instanceof Error ? err.message : String(err))
+      }
+    })
+  },
+
+  check_print: async (p) => {
+    await threeApi.ready()
+    try {
+      const scene = sceneById(p.layer_id, 'check')
+      const ids = Array.isArray(p.objects) ? (p.objects as unknown[]).map(String) : undefined
+      const n = (k: string): number | undefined => (p[k] === undefined ? undefined : num(p[k], k))
+      return await checkPrint(scene, { objects: ids, size_mm: n('size_mm'), min_wall: n('min_wall'), max_overhang: n('max_overhang'), fix: p.fix === true })
+    } catch (err) {
+      fail(err instanceof Error ? err.message : String(err))
+    }
+  },
+
+  save_asset: async (p) => {
+    try {
+      const out = await saveAssetTool(p)
+      ui().toast(`${clientLabel} saved the asset ${String(p.name)}`, 'ai')
+      return out
+    } catch (err) {
+      fail(err instanceof Error ? err.message : String(err))
+    }
+  },
+
+  place_asset: async (p) => {
+    try {
+      await threeApi.ready()
+      return await placeAssetTool(p)
+    } catch (err) {
+      fail(err instanceof Error ? err.message : String(err))
+    }
+  },
+
+  list_assets: async (p) => {
+    try {
+      return await listAssetsTool(p)
+    } catch (err) {
+      fail(err instanceof Error ? err.message : String(err))
+    }
+  },
+
+  blender_render: async (p) => {
+    let run: () => Promise<unknown>
+    try {
+      run = planBlenderRender(p)
+    } catch (err) {
+      fail(err instanceof Error ? err.message : String(err))
+    }
+    return asJob('blender_render', p, async () => {
+      point({ x: editor.width / 2, y: editor.height / 2 }, 'rendering in Blender')
+      return run!()
+    })
+  },
+
+  blender_process: async (p) => {
+    let run: () => Promise<unknown>
+    try {
+      run = planBlenderProcess(p)
+    } catch (err) {
+      fail(err instanceof Error ? err.message : String(err))
+    }
+    return asJob('blender_process', p, () => run!())
   },
 
   undo: (p) => stepHistory('undo', p),
@@ -1303,12 +2117,16 @@ const handlers: Record<string, (p: Params) => unknown | Promise<unknown>> = {
       let layer: Layer | undefined
       if (p.layer === undefined || p.layer === null || p.layer === '') {
         // Keyframes for a 3D object find the object's own layer.
-        const keys = Array.isArray(p.keyframes) ? (p.keyframes as { object?: unknown }[]) : []
+        const keys = [
+          ...(Array.isArray(p.keyframes) ? (p.keyframes as { object?: unknown }[]) : []),
+          ...(Array.isArray(p.drivers) ? (p.drivers as { object?: unknown }[]) : [])
+        ]
         const ref = keys.find((k) => k?.object)?.object ?? (p.path as { object?: unknown } | undefined)?.object
         if (ref) {
           const o = threeApi.listObjects().find((x) => x.id === String(ref)) ?? threeApi.listGroups().find((x) => x.id === String(ref))
-          if (!o) fail(`There is no 3D object or group "${String(ref)}". get_canvas_info lists objects_3d and groups_3d.`)
-          layer = editor.layerById(String(o!.layerId))
+          const bone = !o ? threeApi.boneLayer(String(ref)) : null
+          if (!o && !bone) fail(`There is no 3D object, group or bone "${String(ref)}". get_canvas_info lists objects_3d and groups_3d; rig_3d lists bones.`)
+          layer = editor.layerById(String(o ? o.layerId : bone))
         }
       }
       layer ??= resolveLayer(p.layer)
@@ -1494,6 +2312,22 @@ const handlers: Record<string, (p: Params) => unknown | Promise<unknown>> = {
     })
   },
 
+  export_web_component: (p) => {
+    const who = clientLabel
+    return asJob('export_web_component', p, async (job) => {
+      try {
+        job.progress(0, 'rendering')
+        point({ x: editor.width / 2, y: editor.height / 2 }, 'exporting')
+        const result = await viaMotion(() => exportWebComponent(p, resolveLayer, job))
+        ui().toast(`${who} exported a web component to ${baseName(String(p.folder ?? ''))}`, 'ai')
+        return result
+      } catch (err) {
+        if (err instanceof ComponentExportError) fail(err.message)
+        throw err
+      }
+    })
+  },
+
   get_job: async (p) => {
     const job = p.id === undefined ? latestJob() : findJob(String(p.id))
     if (!job) fail(p.id === undefined ? 'No job has run yet.' : `There is no job "${String(p.id)}". Jobs are kept until 20 newer ones have ended.`)
@@ -1525,7 +2359,7 @@ const handlers: Record<string, (p: Params) => unknown | Promise<unknown>> = {
       return { mimeType: 'image/png', data: f.data, width: f.width, height: f.height, canvas_width: editor.width, canvas_height: editor.height, scale: f.scale }
     }
     // A 3D layer may still be showing its quick preview; get the finished render.
-    threeApi.settle()
+    await threeApi.settle()
     const src = p.layer !== undefined ? resolveLayer(p.layer).canvas : editor.flattened()
     const scale = Math.min(1, max / Math.max(src.width, src.height))
     const w = Math.max(1, Math.round(src.width * scale)), h = Math.max(1, Math.round(src.height * scale))
@@ -1633,11 +2467,36 @@ function lightSpec(p: Params): LightSpec {
 function modifierSpec(p: Params): ModifierSpec {
   const keys = [
     'kind', 'recipe', 'enabled', 'operation', 'object', 'hide_object', 'count', 'mode', 'offset', 'axis', 'angle', 'center', 'path', 'align',
-    'axes', 'thickness', 'levels', 'sharp', 'width', 'index', 'depth', 'height', 'fit'
+    'axes', 'thickness', 'levels', 'sharp', 'width', 'index', 'depth', 'height', 'fit', 'seed', 'scale', 'turn', 'facing'
   ] as const
   const out: Record<string, unknown> = {}
   for (const k of keys) if (p[k] !== undefined) out[k] = p[k]
   return out as ModifierSpec
+}
+
+/** The view fields of set_3d_view, add_3d_camera and update_3d_camera. */
+function viewParams(p: Params): ViewSpec {
+  const n = (k: string): number | undefined => (p[k] === undefined ? undefined : num(p[k], k))
+  const pt = (k: string): { x?: number; y?: number; z?: number } | undefined => {
+    const v = p[k]
+    if (v === undefined) return undefined
+    if (!v || typeof v !== 'object') fail(`${k} must be { x, y, z } in canvas pixels (z toward the viewer).`)
+    const o = v as Record<string, unknown>
+    return { x: o.x === undefined ? undefined : num(o.x, `${k}.x`), y: o.y === undefined ? undefined : num(o.y, `${k}.y`), z: o.z === undefined ? undefined : num(o.z, `${k}.z`) }
+  }
+  return {
+    yaw: n('yaw'), pitch: n('pitch'), zoom: n('zoom'), pan_x: n('pan_x'), pan_y: n('pan_y'), pan_z: n('pan_z'), lens: n('lens'), roll: n('roll'),
+    position: pt('position'), target: pt('target'),
+    reset: p.reset === true
+  }
+}
+
+/** A pivot field: undefined leaves it alone, null puts it back in the middle. */
+function pivotParam(v: unknown): { x?: number; y?: number; z?: number } | null | undefined {
+  if (v === undefined || v === null) return v as null | undefined
+  if (typeof v !== 'object') fail('pivot must be { x, y, z } in canvas pixels, or null for the middle.')
+  const o = v as Record<string, unknown>
+  return { x: o.x === undefined ? undefined : num(o.x, 'pivot.x'), y: o.y === undefined ? undefined : num(o.y, 'pivot.y'), z: o.z === undefined ? undefined : num(o.z, 'pivot.z') }
 }
 
 function spec3d(p: Params, full: boolean): Partial<Object3DSpec> {

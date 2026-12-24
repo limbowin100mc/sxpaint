@@ -1,4 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react'
+import { GeoEditor } from './three/geo/GeoEditor'
+import { NodeEditor } from './three/NodeEditor'
 import { X } from 'lucide-react'
 import { WHITE } from './engine/color'
 import { editor } from './engine/editor'
@@ -6,6 +8,10 @@ import { installAiBridge } from './engine/ai'
 import { registerFilterCommands } from './engine/filters'
 import { registerTools } from './engine/tools'
 import { registerThree } from './three'
+import { SpaceStrip } from './three/space/SpaceTabs'
+import { SpaceView } from './three/space/SpaceView'
+import { UvPanel } from './three/space/UvPanel'
+import { useSpace } from './three/space/state'
 import { registerMotion, Timeline } from './motion'
 import { registerWeb } from './web'
 import { registerFx } from './fx'
@@ -76,6 +82,8 @@ export function App(): ReactNode {
   })
   useEditor('doc', 'history')
   const showStatus = useUi((s) => s.showStatusBar)
+  const space = useSpace((s) => (s.open ? (s.side ? 'side' : 'wide') : undefined))
+  const flat = useSpace((s) => s.open && (s.tab === 'uv' || s.tab === 'paint'))
   useTheme()
   useKeyboard()
   useWindowTitle(editor.name, editor.dirty)
@@ -93,14 +101,19 @@ export function App(): ReactNode {
 
   if (!ready) return null
   return (
-    <div className="app">
+    <div className="app" data-space={space} data-flat={flat || undefined}>
       <TitleBar />
       <OptionsBar />
       <ToolRail />
       <Stage />
+      {flat && <UvPanel />}
+      {space && <SpaceView />}
       <Dock />
       <Timeline />
-      {showStatus && <StatusBar />}
+      <NodeEditor />
+      <GeoEditor />
+      {space && <SpaceStrip />}
+      {showStatus && !space && <StatusBar />}
       <DialogHost />
       <CommandPalette />
       <Toasts />

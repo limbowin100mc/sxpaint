@@ -120,6 +120,8 @@ export interface LayerScene {
    * turntable loop, and the turning icons of a web export).
    */
   renderPosed?(out: HTMLCanvasElement, pose: ScenePose): void
+  /** True when the scene changes with time on its own (point caches), so every moment needs a posed render. */
+  timed?(): boolean
   /** Finishes any render still pending, so the layer canvas holds the final picture. */
   settle?(): void
   dispose(): void

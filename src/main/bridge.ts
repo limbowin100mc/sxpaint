@@ -50,8 +50,27 @@ function broadcastStatus(): void {
   getWindow()?.webContents.send('bridge:status', getBridgeStatus())
 }
 
+/** How long after an AI's last request the window may go back to sleep behind others. */
+const AWAKE_MS = 90_000
+let sleepTimer: NodeJS.Timeout | null = null
+
+/**
+ * An AI usually works while another window covers sxpaint. Chromium then slows
+ * timers, after five minutes to one a minute, and a render that waits on them
+ * all but stops. So the window stays awake while requests keep coming.
+ */
+function keepAwake(win: BrowserWindow): void {
+  if (sleepTimer) clearTimeout(sleepTimer)
+  else win.webContents.setBackgroundThrottling(false)
+  sleepTimer = setTimeout(() => {
+    sleepTimer = null
+    if (!win.isDestroyed()) win.webContents.setBackgroundThrottling(true)
+  }, AWAKE_MS)
+}
+
 function dispatch(req: BridgeRequest): void {
   const win = getWindow()
+  if (win) keepAwake(win)
   if (!win || !rendererReady) {
     queue.push(req)
     return

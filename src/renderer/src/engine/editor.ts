@@ -75,6 +75,8 @@ export interface Tool {
   commit?(): void
   /** Returns true if something was cancelled. */
   cancel?(): boolean
+  /** A plain (no Ctrl) wheel turn over the stage; true when the tool used it, so the canvas doesn't pan. */
+  wheel?(e: ToolPointer, ev: WheelEvent): boolean
 }
 
 export interface Floating {
@@ -156,6 +158,11 @@ export class Editor {
    */
   animTime: number | null = null
   stageInterceptor: StageInterceptor | null = null
+  /**
+   * Draws the whole picture instead of the layers (the video sequence's
+   * program while its view is open); returns false to draw the layers.
+   */
+  frameOverride: ((ctx: CanvasRenderingContext2D, t: number | null) => boolean) | null = null
   /** Called before undo/redo so open edit sessions (slider drags) are recorded first. */
   beforeHistoryMove: (() => void) | null = null
   antsOffset = 0
@@ -369,6 +376,20 @@ export class Editor {
     this.history.push({ ...entry, source: entry.source ?? this.source, time: Date.now() })
     this.syncDirty()
     this.emit('history')
+  }
+
+  /** Runs `fn` and makes everything it pushed to the history one undo step. */
+  async bundle<T>(label: string, fn: () => T | Promise<T>): Promise<T> {
+    // Layer property changes wait a moment to merge; settle them so they land on the right side of the bundle.
+    if (this.propBefore) this.flushLayerProps(this.propLabel)
+    const from = this.history.index
+    try {
+      return await fn()
+    } finally {
+      if (this.propBefore) this.flushLayerProps(this.propLabel)
+      this.history.squash(from, label)
+      this.emit('history')
+    }
   }
 
   undo(): void {
@@ -687,7 +708,9 @@ export class Editor {
       const motion = cloneMotion(layer.motion)
       if (motion) {
         motion.effects = motion.effects.filter((e) => e.type !== 'turntable')
-        for (const k of Object.keys(motion.tracks)) if (k.startsWith('obj:') || k.startsWith('scene:')) delete motion.tracks[k]
+        for (const k of Object.keys(motion.tracks)) if (/^(obj|scene|shape|geo):/.test(k)) delete motion.tracks[k]
+        for (const k of Object.keys(motion.drivers ?? {})) if (/^(obj|scene|shape|geo):/.test(k)) delete motion.drivers![k]
+        delete motion.strips
         delete motion.objPaths
       }
       flat.motion = motion
@@ -722,11 +745,14 @@ export class Editor {
       }
     }
     Object.assign(layer, patch)
+    this.propLabel = label
     if (this.propTimer) clearTimeout(this.propTimer)
     this.propTimer = window.setTimeout(() => this.flushLayerProps(label), 400)
     this.invalidate()
     this.emit('layers')
   }
+
+  private propLabel = 'Layer properties'
 
   private flushLayerProps(label: string): void {
     if (this.propTimer) clearTimeout(this.propTimer)
@@ -1400,6 +1426,11 @@ export class Editor {
     const el = ev.currentTarget as HTMLElement
     const rect = el.getBoundingClientRect()
     const anchor = { x: ev.clientX - rect.left, y: ev.clientY - rect.top }
+    // Ctrl+wheel always zooms the canvas; a plain wheel may belong to the tool (the 3D tool zooms its camera).
+    if (!ev.ctrlKey && !ev.metaKey && !this.pointerDown && this.tool?.wheel?.(this.toPointer(ev, rect, 0), ev)) {
+      this.invalidateOverlay()
+      return
+    }
     if (ev.ctrlKey || ev.metaKey) {
       const factor = Math.exp(-ev.deltaY * (ev.deltaMode === 1 ? 0.05 : 0.0022))
       this.setZoom(this.view.zoom * factor, anchor)
@@ -1439,7 +1470,11 @@ export class Editor {
     this.schedule()
   }
 
+  /** The 3D space draws the 3D tools' marks itself: told whenever they changed. */
+  onMarks: (() => void) | null = null
+
   invalidateOverlay(): void {
+    this.onMarks?.()
     this.needOverlay = true
     this.schedule()
   }
@@ -1478,6 +1513,7 @@ export class Editor {
     c.globalAlpha = 1
     c.globalCompositeOperation = 'source-over'
     c.clearRect(0, 0, this.width, this.height)
+    if (this.frameOverride?.(c, this.animTime)) return
     const previewing = this.hasPreview()
     const active = this.activeLayer
     composeLayers(c, this.layers, this.width, this.height, {

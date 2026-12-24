@@ -14,8 +14,10 @@
 // Pure data and math only; no editor or DOM dependencies (paths are measured
 // through the DOM in path.ts).
 
+import { compileExpr } from './expr'
 import { DEFAULT_EASE, easeFn, type EaseId } from './easing'
 import { pointOnPath } from './path'
+import { cloneSequence, type Sequence } from './sequence'
 
 // ── Keyframes ─────────────────────────────────────────────────────────────
 
@@ -41,6 +43,92 @@ export interface DocMotion {
   loop: boolean
   /** The document camera's keyframes: x, y (pan, px), zoom (multiplier), rotation (degrees). */
   camera?: Tracks
+  /** The soundtrack: playback, beat markers and sound in video exports. */
+  audio?: DocAudio
+  /** Reusable clips and the pose library, for rigs (played by layer strips). */
+  actions?: ActionData[]
+  /** Clip-timeline video editing: tracks of videos, pictures, sounds and clips of this animation (sequence.ts). */
+  sequence?: Sequence
+}
+
+/**
+ * A clip of bone motion, or one pose (the pose library). Channels are keyed
+ * `<bone name>:<prop>` (props as for objects: rotation_z, x, scale…), so a
+ * clip plays on any rig whose bones have those names.
+ */
+export interface ActionData {
+  id: string
+  name: string
+  kind: 'action' | 'pose'
+  /** Seconds; 0 for a pose. */
+  length: number
+  channels: Tracks
+}
+
+/** An action placed on a 3D layer's timeline, playing on one rig. */
+export interface StripData {
+  id: string
+  action: string
+  /** The rig (a 3D group with bones) it moves. */
+  rig: string
+  /** Timeline seconds where it starts. */
+  start: number
+  /** Plays this many times end to end. Default 1. */
+  repeat?: number
+  /** Playback speed. Default 1. */
+  speed?: number
+  /** How strongly it moves the bones, 0 to 1. Default 1. */
+  influence?: number
+  /** Seconds to fade in and out. */
+  blendIn?: number
+  blendOut?: number
+  /** replace (default) mixes toward the clip; add puts the clip on top of what is there. */
+  mode?: 'replace' | 'add'
+  /** How long a pose strip holds, seconds. Default 1. */
+  hold?: number
+  muted?: boolean
+}
+
+/** How long a strip runs on the timeline. */
+export function stripLength(s: StripData, a: ActionData | undefined): number {
+  if (!a || a.kind === 'pose' || a.length <= 0) return Math.max(1 / 60, s.hold ?? 1)
+  return (a.length / Math.max(0.01, s.speed ?? 1)) * Math.max(0.01, s.repeat ?? 1)
+}
+
+/** The props an action channel can drive. */
+export const ACTION_PROPS = ['x', 'y', 'z', 'rotation_x', 'rotation_y', 'rotation_z', 'scale'] as const
+
+/** Splits an action channel key into its bone name and prop. */
+export function actionChannel(key: string): { bone: string; prop: ObjProp } | null {
+  const i = key.lastIndexOf(':')
+  if (i <= 0) return null
+  const prop = key.slice(i + 1)
+  if (!(ACTION_PROPS as readonly string[]).includes(prop)) return null
+  return { bone: key.slice(0, i), prop: prop as ObjProp }
+}
+
+export function cloneAction(a: ActionData): ActionData {
+  return { ...a, channels: cloneTracks(a.channels) }
+}
+
+/** A soundtrack. Its bytes live in the document's asset store under `asset`. */
+export interface DocAudio {
+  asset: string
+  name: string
+  /** Seconds into the timeline where the sound starts (negative skips its start). */
+  offset: number
+  /** Loudness, 0 to 2. */
+  gain: number
+  /** Length of the sound in seconds. */
+  length: number
+  /** Beat times in timeline seconds, sorted (found by beat detection or set by hand). */
+  beats?: number[]
+  /** Tempo in beats per minute, when the beats are even. */
+  bpm?: number
+  /** Beats per bar, for bar numbers and bar snapping. Default 4. */
+  beatsPerBar?: number
+  /** Loudness envelope for the timeline waveform: peak per 1/50 s, 0 to 1. */
+  peaks?: number[]
 }
 
 export const defaultDocMotion = (): DocMotion => ({ duration: 5, fps: 30, loop: true })
@@ -54,6 +142,9 @@ export function cloneTracks(t: Tracks | undefined): Tracks {
 export function cloneDocMotion(d: DocMotion): DocMotion {
   const out: DocMotion = { duration: d.duration, fps: d.fps, loop: d.loop }
   if (d.camera && Object.keys(d.camera).length) out.camera = cloneTracks(d.camera)
+  if (d.audio) out.audio = { ...d.audio, ...(d.audio.beats ? { beats: [...d.audio.beats] } : {}), ...(d.audio.peaks ? { peaks: [...d.audio.peaks] } : {}) }
+  if (d.actions?.length) out.actions = d.actions.map(cloneAction)
+  if (d.sequence) out.sequence = cloneSequence(d.sequence)
   return out
 }
 
@@ -122,7 +213,7 @@ export const OBJ_DEFS: Record<ObjProp, Omit<ChannelDef, 'id'>> = {
 }
 
 /** A 3D layer's lights and camera. */
-export const SCENE_PROPS = ['light_direction', 'light_intensity', 'camera_yaw', 'camera_pitch', 'camera_zoom'] as const
+export const SCENE_PROPS = ['light_direction', 'light_intensity', 'camera_yaw', 'camera_pitch', 'camera_zoom', 'camera'] as const
 export type SceneProp = (typeof SCENE_PROPS)[number]
 
 export const SCENE_DEFS: Record<SceneProp, Omit<ChannelDef, 'id'>> = {
@@ -130,7 +221,9 @@ export const SCENE_DEFS: Record<SceneProp, Omit<ChannelDef, 'id'>> = {
   light_intensity: { label: 'Light intensity', unit: '%', rest: 1, min: 0, max: 2, step: 0.01, display: 100 },
   camera_yaw: { label: 'Camera orbit', unit: '°', rest: 0, min: -36000, max: 36000, step: 1, display: 1 },
   camera_pitch: { label: 'Camera height', unit: '°', rest: 0, min: -85, max: 85, step: 1, display: 1 },
-  camera_zoom: { label: 'Camera zoom', unit: '%', rest: 1, min: 0.1, max: 10, step: 0.01, display: 100 }
+  camera_zoom: { label: 'Camera zoom', unit: '%', rest: 1, min: 0.1, max: 10, step: 0.01, display: 100 },
+  /** Which camera object the layer renders through, by its shot number (0: the layer's own view). Switches, never blends. */
+  camera: { label: 'Camera', unit: '', rest: 0, min: 0, max: 999, step: 1, display: 1 }
 }
 
 /** The document camera. */
@@ -145,6 +238,14 @@ export const CAM_DEFS: Record<CamProp, Omit<ChannelDef, 'id'>> = {
 }
 
 export const objKey = (id: string, p: ObjProp): string => `obj:${id}:${p}`
+/** A shape key's weight on a 3D object. */
+export const shapeKey = (objectId: string, keyId: string): string => `shape:${objectId}:${keyId}`
+
+export const SHAPE_DEF: Omit<ChannelDef, 'id'> = { label: 'Shape key', unit: '%', rest: 0, min: -1, max: 2, step: 0.01, display: 100 }
+/** An input of an object's geometry graph; `part`: which number of a vector or colour. */
+export const graphKey = (objectId: string, stepId: string, input: string, part?: number): string =>
+  `geo:${objectId}:${stepId}:${encodeURIComponent(input)}${part === undefined ? '' : `:${part}`}`
+export const GRAPH_DEF: Omit<ChannelDef, 'id'> = { label: 'Geometry input', unit: '', rest: 0, min: -1e6, max: 1e6, step: 0.01, display: 1 }
 export const sceneKey = (p: SceneProp): string => `scene:${p}`
 export const fxKey = (id: string, param: string): string => `fx:${id}:${param}`
 
@@ -153,6 +254,27 @@ export type Channel =
   | { kind: 'obj'; id: string; prop: ObjProp }
   | { kind: 'scene'; prop: SceneProp }
   | { kind: 'fx'; id: string; param: string }
+  | { kind: 'shape'; id: string; key: string }
+  | { kind: 'geo'; id: string; step: string; input: string; part?: number }
+
+/** What only a 3D layer has. */
+/** A layer's keyframes, drivers and paths with the ids of what they move renamed (a copied 3D layer's objects get new ones). */
+export function renameTargets(m: LayerMotion, ids: ReadonlyMap<string, string>): void {
+  const key = (k: string): string => {
+    const p = k.split(':')
+    if (p.length < 3 || !['obj', 'shape', 'geo'].includes(p[0])) return k
+    p[1] = ids.get(p[1]) ?? p[1]
+    if (p[0] === 'geo') p[2] = ids.get(p[2]) ?? p[2]
+    return p.join(':')
+  }
+  const all = <T>(r: Record<string, T>, to: (k: string) => string): Record<string, T> => Object.fromEntries(Object.entries(r).map(([k, v]) => [to(k), v]))
+  m.tracks = all(m.tracks, key)
+  if (m.drivers) m.drivers = Object.fromEntries(Object.entries(m.drivers).map(([k, src]) => [key(k), src.replace(/(ch\(\s*(['"]))([^'"]+)\2/g, (_, open: string, q: string, name: string) => `${open}${key(name)}${q}`)]))
+  if (m.objPaths) m.objPaths = all(m.objPaths, (id) => ids.get(id) ?? id)
+  if (m.strips) m.strips = m.strips.map((s) => ({ ...s, rig: ids.get(s.rig) ?? s.rig }))
+}
+
+export const is3dChannel = (ch: Channel): boolean => ch.kind === 'obj' || ch.kind === 'scene' || ch.kind === 'shape' || ch.kind === 'geo'
 
 export function parseChannel(key: string): Channel | null {
   if (isPropId(key)) return { kind: 'prop', prop: key }
@@ -164,6 +286,14 @@ export function parseChannel(key: string): Channel | null {
     return { kind: 'scene', prop: parts[1] as SceneProp }
   }
   if (parts[0] === 'fx' && parts.length === 3 && parts[1] && parts[2]) return { kind: 'fx', id: parts[1], param: parts[2] }
+  if (parts[0] === 'shape' && parts.length === 3 && parts[1] && parts[2]) return { kind: 'shape', id: parts[1], key: parts[2] }
+  if (parts[0] === 'geo' && (parts.length === 4 || (parts.length === 5 && /^[0-2]$/.test(parts[4]))) && parts[1] && parts[2] && parts[3]) {
+    try {
+      return { kind: 'geo', id: parts[1], step: parts[2], input: decodeURIComponent(parts[3]), ...(parts.length === 5 ? { part: +parts[4] } : {}) }
+    } catch {
+      return null
+    }
+  }
   return null
 }
 
@@ -368,6 +498,10 @@ export interface LayerMotion {
   pivot?: { x: number; y: number }
   /** How strongly the document camera moves this layer: 1 normal, 0 fixed to the frame, 2 twice as near. */
   parallax?: number
+  /** Channels computed by an expression (drivers), by channel key. */
+  drivers?: Record<string, string>
+  /** Actions playing on rigs (3D layers), in mixing order: later strips go on top. */
+  strips?: StripData[]
 }
 
 export const emptyMotion = (): LayerMotion => ({ tracks: {}, base: {}, effects: [], tile: false })
@@ -386,6 +520,8 @@ export function cloneMotion(m: LayerMotion | null | undefined): LayerMotion | nu
   }
   if (m.pivot) out.pivot = { ...m.pivot }
   if (m.parallax !== undefined && m.parallax !== 1) out.parallax = m.parallax
+  if (m.drivers && Object.keys(m.drivers).length) out.drivers = { ...m.drivers }
+  if (m.strips?.length) out.strips = m.strips.map((s) => ({ ...s }))
   return out
 }
 
@@ -396,7 +532,9 @@ export function isEmptyMotion(m: LayerMotion | null | undefined): boolean {
   const based = Object.entries(m.base).some(([k, v]) => v !== undefined && isPropId(k) && v !== propDef(k).rest)
   const pathed = !!m.path || (!!m.objPaths && Object.keys(m.objPaths).length > 0)
   const shaped = !!m.pivot || (m.parallax !== undefined && m.parallax !== 1)
-  return !keyed && !based && !pathed && !shaped && !m.effects.some((e) => e.on)
+  const driven = !!m.drivers && Object.keys(m.drivers).length > 0
+  const stripped = !!m.strips?.length
+  return !keyed && !based && !pathed && !shaped && !driven && !stripped && !m.effects.some((e) => e.on)
 }
 
 export function keyCount(m: LayerMotion | null | undefined): number {
@@ -440,6 +578,12 @@ export type ObjAnim = Partial<Record<ObjProp, number>>
 export interface SceneAnim {
   objects: Record<string, ObjAnim>
   values: Partial<Record<SceneProp, number>>
+  /** Shape key weights by object id, then key id. */
+  shapes?: Record<string, Record<string, number>>
+  /** Geometry graph inputs by step id, then name: a number, or the moving parts of a vector or colour. */
+  graphs?: Record<string, Record<string, number | (number | undefined)[]>>
+  /** Seconds on the timeline, for point caches (cloth); set when the scene has any. */
+  time?: number
 }
 
 /** Everything needed to draw a layer at one moment. */
@@ -502,10 +646,114 @@ export function sampleTrack(keys: Keyframe[], t: number): number {
   return a.v + (b.v - a.v) * k
 }
 
+/** Channels that switch rather than blend: their value is the last key's at or before t. */
+export const STEP_CHANNELS: ReadonlySet<string> = new Set(['scene:camera'])
+
+/** A switching channel's value: the last key at or before t (the first key before it). */
+export function stepTrack(keys: Keyframe[], t: number): number {
+  let v = keys[0].v
+  for (const k of keys) {
+    if (k.t <= t + 1e-9) v = k.v
+    else break
+  }
+  return v
+}
+
 export function propValue(m: LayerMotion, prop: PropId, t: number): number {
+  if (m.drivers?.[prop]) return channelAt(m, prop, t)
   const keys = m.tracks[prop]
   if (keys && keys.length) return sampleTrack(keys, t)
   return m.base[prop] ?? propDef(prop).rest
+}
+
+// ── Drivers ───────────────────────────────────────────────────────────────
+// A driven channel's value comes from its expression, which can read the
+// channel's own keyed value ("value"), time, the beat and other channels.
+
+interface DriverHost {
+  doc(): DocMotion | null
+  /** The value a 3D object or effect channel has without keyframes. */
+  rest(m: LayerMotion, key: string): number | undefined
+  /** A rig's bone ids by lower-case name. */
+  bones?(m: LayerMotion, rig: string): Record<string, string> | null
+}
+
+let host: DriverHost = { doc: () => null, rest: () => undefined }
+
+export function setDriverHost(h: DriverHost): void {
+  host = h
+}
+
+function channelDef(key: string): { min: number; max: number; rest: number } | null {
+  const ch = parseChannel(key)
+  if (!ch) return null
+  if (ch.kind === 'prop') return propDef(ch.prop)
+  if (ch.kind === 'obj') return OBJ_DEFS[ch.prop]
+  if (ch.kind === 'scene') return SCENE_DEFS[ch.prop]
+  if (ch.kind === 'shape') return SHAPE_DEF
+  if (ch.kind === 'geo') return GRAPH_DEF
+  return null
+}
+
+/** A channel's value from its keyframes or resting value, ignoring any driver. */
+export function rawChannel(m: LayerMotion, key: string, t: number): number {
+  const keys = m.tracks[key]
+  if (keys?.length) return STEP_CHANNELS.has(key) ? stepTrack(keys, t) : sampleTrack(keys, t)
+  if (key in m.base) return m.base[key]
+  return host.rest(m, key) ?? channelDef(key)?.rest ?? 0
+}
+
+/** Where t falls among the beats: whole beats so far plus the way into the next one. */
+export function beatInfo(doc: DocMotion | null, t: number): { beat: number; bar: number; phase: number } {
+  const beats = doc?.audio?.beats
+  if (!beats?.length) return { beat: 0, bar: 0, phase: 0 }
+  const per = Math.max(1, doc!.audio!.beatsPerBar ?? 4)
+  let lo = 0, hi = beats.length - 1
+  if (t < beats[0]) {
+    const gap = beats.length > 1 ? beats[1] - beats[0] : 0.5
+    const b = (t - beats[0]) / Math.max(1e-3, gap)
+    return { beat: b, bar: b / per, phase: b - Math.floor(b) }
+  }
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1
+    if (beats[mid] <= t) lo = mid
+    else hi = mid - 1
+  }
+  const next = beats[lo + 1] ?? beats[lo] + (beats.length > 1 ? beats[lo] - beats[lo - 1] : 0.5)
+  const phase = Math.min(1, Math.max(0, (t - beats[lo]) / Math.max(1e-3, next - beats[lo])))
+  const beat = lo + phase
+  return { beat, bar: beat / per, phase }
+}
+
+let depth = 0
+
+/** A channel's value at t, with its driver applied (`raw` saves sampling it again). */
+export function channelAt(m: LayerMotion, key: string, t: number, raw?: number): number {
+  const base = raw ?? rawChannel(m, key, t)
+  const src = m.drivers?.[key]
+  // Channels reading each other in a ring stop after a few steps.
+  if (!src || depth > 6) return base
+  let fn
+  try {
+    fn = compileExpr(src)
+  } catch {
+    return base
+  }
+  const doc = host.doc()
+  const fps = doc?.fps ?? 30
+  const b = beatInfo(doc, t)
+  depth++
+  try {
+    const v = fn({
+      t, frame: Math.round(t * fps), fps, duration: doc?.duration ?? 5, value: base,
+      beat: b.beat, bar: b.bar, beat_phase: b.phase,
+      ch: (k) => channelAt(m, k, t)
+    })
+    const d = channelDef(key)
+    return d ? Math.min(d.max, Math.max(d.min, v)) : v
+  } finally {
+    depth--
+  }
 }
 
 const TAU = Math.PI * 2
@@ -658,9 +906,76 @@ export function samplePose(m: LayerMotion, t: number, doc: DocMotion, w: number,
 }
 
 /** Animated 3D values of a layer at time t, or null when nothing 3D is animated. */
+/** Smooth 0 to 1 fade. */
+const fade01 = (x: number): number => (x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x))
+
+/**
+ * Mixes a layer's strips into bone values at time t: each strip's clip time,
+ * its fades and influence, replace or add. Starts from `objects`.
+ */
+export function mixStrips(m: LayerMotion, t: number, doc: DocMotion, objects: Record<string, ObjAnim>): boolean {
+  if (!m.strips?.length || !doc.actions?.length) return false
+  let any = false
+  for (const s of m.strips) {
+    if (s.muted) continue
+    const a = doc.actions.find((x) => x.id === s.action)
+    if (!a) continue
+    const len = stripLength(s, a)
+    const local = t - s.start
+    if (local < 0 || local > len + 1e-9) continue
+    const bones = host.bones?.(m, s.rig)
+    if (!bones) continue
+    let tau = 0
+    if (a.kind !== 'pose' && a.length > 0) {
+      const raw = local * Math.max(0.01, s.speed ?? 1)
+      // The last moment of the last repeat is the clip's end, not its start.
+      tau = local >= len - 1e-9 ? a.length : raw % a.length
+    }
+    const w =
+      Math.max(0, Math.min(1, s.influence ?? 1)) *
+      (s.blendIn && s.blendIn > 0 ? fade01(local / s.blendIn) : 1) *
+      (s.blendOut && s.blendOut > 0 ? fade01((len - local) / s.blendOut) : 1)
+    if (w <= 1e-6) continue
+    for (const [key, keys] of Object.entries(a.channels)) {
+      if (!keys?.length) continue
+      const ch = actionChannel(key)
+      const id = ch && bones[ch.bone.toLowerCase()]
+      if (!ch || !id) continue
+      const v = sampleTrack(keys, tau)
+      const o = (objects[id] ??= {})
+      const rest = ch.prop === 'scale' ? 1 : 0
+      const cur = o[ch.prop] ?? host.rest(m, objKey(id, ch.prop)) ?? rest
+      o[ch.prop] = s.mode === 'add' ? (ch.prop === 'scale' ? cur * (1 + (v - 1) * w) : cur + v * w) : cur + (v - cur) * w
+      any = true
+    }
+  }
+  return any
+}
+
+type GraphChannel = Extract<Channel, { kind: 'geo' }>
+function setGraphValue(anim: SceneAnim, ch: GraphChannel, v: number): void {
+  const step = ((anim.graphs ??= {})[ch.step] ??= {})
+  if (ch.part === undefined) {
+    step[ch.input] = v
+    return
+  }
+  const parts = Array.isArray(step[ch.input]) ? (step[ch.input] as (number | undefined)[]) : []
+  parts[ch.part] = v
+  step[ch.input] = parts
+}
+function graphValue(anim: SceneAnim, ch: GraphChannel): number | undefined {
+  const v = anim.graphs?.[ch.step]?.[ch.input]
+  return Array.isArray(v) ? v[ch.part ?? 0] : v
+}
+
 export function sampleScene(m: LayerMotion, t: number, doc: DocMotion): SceneAnim | null {
   let out: SceneAnim | null = null
   const get = (): SceneAnim => (out ??= { objects: {}, values: {} })
+  // Strips first: the layer's own keyframes and drivers go on top of them.
+  if (m.strips?.length) {
+    const objects: Record<string, ObjAnim> = {}
+    if (mixStrips(m, t, doc, objects)) get().objects = objects
+  }
   for (const [key, keys] of Object.entries(m.tracks)) {
     if (!keys?.length) continue
     if (key.startsWith('obj:')) {
@@ -670,8 +985,25 @@ export function sampleScene(m: LayerMotion, t: number, doc: DocMotion): SceneAni
       o[ch.prop] = sampleTrack(keys, t)
     } else if (key.startsWith('scene:')) {
       const ch = parseChannel(key)
-      if (ch?.kind === 'scene') get().values[ch.prop] = sampleTrack(keys, t)
+      if (ch?.kind === 'scene') get().values[ch.prop] = STEP_CHANNELS.has(key) ? stepTrack(keys, t) : sampleTrack(keys, t)
+    } else if (key.startsWith('shape:')) {
+      const ch = parseChannel(key)
+      if (ch?.kind === 'shape') ((get().shapes ??= {})[ch.id] ??= {})[ch.key] = sampleTrack(keys, t)
+    } else if (key.startsWith('geo:')) {
+      const ch = parseChannel(key)
+      if (ch?.kind === 'geo') setGraphValue(get(), ch, sampleTrack(keys, t))
     }
+  }
+  for (const key of Object.keys(m.drivers ?? {})) {
+    const ch = parseChannel(key)
+    if (ch?.kind === 'obj') {
+      const o = (get().objects[ch.id] ??= {})
+      o[ch.prop] = channelAt(m, key, t, o[ch.prop])
+    } else if (ch?.kind === 'scene') get().values[ch.prop] = channelAt(m, key, t, get().values[ch.prop])
+    else if (ch?.kind === 'shape') {
+      const w = ((get().shapes ??= {})[ch.id] ??= {})
+      w[ch.key] = channelAt(m, key, t, w[ch.key])
+    } else if (ch?.kind === 'geo') setGraphValue(get(), ch, channelAt(m, key, t, graphValue(get(), ch)))
   }
   for (const [id, path] of Object.entries(m.objPaths ?? {})) {
     const pt = pointOnPath(path.d, pathProgress(path, t, Math.max(1e-6, doc.duration)))

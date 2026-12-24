@@ -1857,8 +1857,13 @@ button {
   background: var(--ink);
   color: var(--panel);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
-  pointer-events: auto;
+  /* Toasts sit over the canvas: the wheel and clicks go through them, except on the dismiss button. */
+  pointer-events: none;
   animation: dialog-in 0.18s var(--ease);
+}
+
+.toast button {
+  pointer-events: auto;
 }
 
 .toast[data-tone='error'] {

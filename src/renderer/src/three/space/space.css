@@ -1,0 +1,219 @@
+/* The 3D space fills the window; its buttons lie over the picture. */
+
+.app[data-space] {
+  --side-w: var(--dock-w);
+  grid-template-rows: var(--titlebar-h) 0 minmax(0, 1fr) auto auto auto;
+  grid-template-columns: 0 minmax(0, 1fr) var(--side-w);
+  grid-template-areas:
+    'title title title'
+    'tabs tabs tabs'
+    'flat stage dock'
+    'strip strip dock'
+    'timeline timeline timeline'
+    'status status status';
+}
+.app[data-space='wide'] { --side-w: 0; }
+/* UV Editing and Texture Paint: the flat picture has the left half. */
+.app[data-space][data-flat] { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) var(--side-w); }
+/* The node editors stand under the view, beside the panel, as part of the window. */
+.app[data-space] > .nodes {
+  grid-area: strip;
+  position: relative;
+  inset: auto;
+  min-width: 0;
+  z-index: 2;
+  box-shadow: none;
+}
+.app[data-space='wide'] > .dock,
+.app[data-space] > .rail,
+.app[data-space] > .options { display: none; }
+/* The scene's panel has the dock to itself. */
+.app[data-space] .three-panel { flex: 1 1 auto; max-height: none; border-bottom: 0; }
+.app[data-space] .three-list { max-height: 34vh; overflow-y: auto; }
+/* The canvas keeps its place underneath, so coming back is instant. */
+.app[data-space] > .stage { visibility: hidden; }
+
+.space {
+  grid-area: stage;
+  position: relative;
+  z-index: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: #3b3b3b;
+  color: #e6e6e6;
+  user-select: none;
+}
+.space__canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.space__marks { touch-action: none; outline: none; }
+
+.space__top {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  right: 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  pointer-events: none;
+}
+.space__top > * { flex: none; pointer-events: auto; }
+.space__top > .space__gap { flex: 1; pointer-events: none; }
+.space__add,
+.space__flat,
+.space__tool,
+.space__round {
+  display: inline-grid;
+  grid-auto-flow: column;
+  place-items: center;
+  border: 0;
+  background: rgba(28, 28, 28, 0.82);
+  color: #d4d4d4;
+  height: 28px;
+}
+.space__add { gap: 4px; padding: 0 8px 0 12px; border-radius: 6px; font-weight: 560; }
+.space__flat { width: 30px; border-radius: 6px; }
+.space__looks { display: flex; border-radius: 6px; overflow: hidden; }
+.space__looks .space__flat { border-radius: 0; }
+.space :is(.space__add, .space__flat, .space__tool, .space__round):hover { background: rgba(64, 64, 64, 0.95); color: #fff; }
+.space :is(.space__flat, .space__tool)[aria-pressed='true'] { background: #4d74b3; color: #fff; }
+.space__round[aria-pressed='true'] { background: #4d74b3; color: #fff; }
+.space__status {
+  padding: 0 10px;
+  height: 28px;
+  line-height: 28px;
+  border-radius: 6px;
+  background: rgba(28, 28, 28, 0.82);
+  white-space: pre;
+  pointer-events: none;
+}
+
+.space__tools {
+  position: absolute;
+  top: 48px;
+  left: 8px;
+  display: flex;
+  flex-direction: column;
+  border-radius: 6px;
+  overflow: hidden;
+}
+.space__tool { width: 36px; height: 36px; }
+
+.space__corner {
+  position: absolute;
+  top: 48px;
+  right: 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 5px;
+}
+.space__ball { width: 88px; height: 88px; border-radius: 50%; touch-action: none; margin-bottom: 2px; }
+.space__ball:hover { background: rgba(255, 255, 255, 0.09); }
+.space__round { width: 30px; height: 30px; border-radius: 50%; }
+.space__here { position: absolute; right: 12px; bottom: 12px; background: rgba(28, 28, 28, 0.82); border-color: transparent; color: #d4d4d4; }
+.space__here:hover { color: #fff; }
+.space__empty { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 10px; }
+
+.space-place { display: grid; gap: 3px; }
+.space-num { display: grid; grid-template-columns: 44px 1fr; align-items: center; gap: 8px; }
+.space-num > span { text-align: right; color: var(--ink-2); font-weight: 560; }
+.space-num[data-axis='x'] > span { color: #d9515f; }
+.space-num[data-axis='y'] > span { color: #83ab3a; }
+.space-num[data-axis='z'] > span { color: #4d83cc; }
+.space-num input {
+  width: 100%;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: 4px;
+  background: var(--raised);
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.space-num input:read-only { cursor: ew-resize; }
+.space-num input:read-only:hover { background: var(--hover); }
+.space-num input:focus:not(:read-only) { cursor: text; text-align: left; }
+
+/* Canvas or 3D space, in the title bar. */
+.titlebar__where { -webkit-app-region: no-drag; margin-left: 10px; }
+
+/* The tabs: in the title bar, or in a row of their own where that has no room. */
+.space-tabs {
+  -webkit-app-region: no-drag;
+  align-self: stretch;
+  display: flex;
+  align-items: flex-end;
+  gap: 1px;
+  min-width: 0;
+  margin-left: 10px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.space-tabs__tab {
+  flex: none;
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 6px 6px 0 0;
+  background: transparent;
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+.space-tabs__tab:hover { background: var(--hover); color: var(--ink); }
+.space-tabs__tab[aria-selected='true'] { background: #3b3b3b; color: #fff; font-weight: 560; }
+@media (max-width: 1560px) {
+  .app[data-space] { grid-template-rows: var(--titlebar-h) 34px minmax(0, 1fr) auto auto auto; }
+  .app[data-space] .titlebar { position: relative; }
+  .space-tabs {
+    position: absolute;
+    top: 100%;
+    left: 0;
+    right: 0;
+    height: 34px;
+    margin: 0;
+    padding: 0 8px;
+    background: var(--panel);
+  }
+}
+
+.space__mode { min-width: 118px; justify-content: space-between; }
+/* Beside the flat picture the view is narrow: what the mode offers goes on a line of its own. */
+.space { container: space / inline-size; }
+@container space (max-width: 860px) {
+  .space__top { flex-wrap: wrap; }
+  .space__top > .space__opts { order: 9; max-width: calc(100% - 110px); }
+  .space__top:has(.space__opts) ~ .space__tools { top: 88px; }
+}
+.space-modes { display: grid; min-width: 168px; }
+.space-modes__item { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 12px 0 8px; border: 0; border-radius: 5px; background: transparent; color: var(--ink); text-align: left; }
+.space-modes__item:hover { background: var(--hover); }
+.space__opts {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  height: 34px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--ink);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.space__top > .space__opts { flex: 0 1 auto; }
+.space__opts > * { flex: none; }
+.space__opts .options__group { gap: 10px; }
+.space__say { color: var(--ink-2); white-space: nowrap; }
+.space__tool--now[data-shape='extrude'] { margin-top: 6px; }
+.space__brushes .space__tool { width: 104px; height: 27px; justify-content: start; padding: 0 10px; }
+
+.uvs { grid-area: flat; position: relative; min-width: 0; min-height: 0; overflow: hidden; background: #2b2b2b; color: #e6e6e6; border-right: 2px solid var(--line); user-select: none; }
+.uvs__canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; outline: none; }
+.uvs__unwrap { padding: 0 12px 0 9px; }
+.uvs .space__add:hover, .uvs .space__flat:hover { background: rgba(64, 64, 64, 0.95); color: #fff; }
+.uvs .space__flat[aria-pressed='true'] { background: #4d74b3; color: #fff; }
+.uvs__none { position: absolute; left: 0; right: 0; bottom: 18px; margin: 0; text-align: center; pointer-events: none; }
+
+.space-strip { grid-area: strip; height: min(30vh, 260px); display: grid; place-content: center; justify-items: center; gap: 10px; background: var(--ground); border-top: 1px solid var(--line); color: var(--ink-2); }
+.space-strip p { margin: 0; }

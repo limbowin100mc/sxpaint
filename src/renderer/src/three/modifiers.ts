@@ -11,9 +11,17 @@ import type { Manifold, ManifoldToplevel } from 'manifold-3d'
 import { geometryKey, objectGeometry } from './build'
 import { manifoldError, manifoldNow } from './manifold'
 import {
-  fromGeometry, fromManifold, loopSubdivide, mat4, solidifyMesh, toGeometry, toManifold, transformMesh, triCount,
+  concatMeshes, fromGeometry, fromManifold, loopSubdivide, mat4, solidifyMesh, toGeometry, toManifold, transformMesh, triCount,
   type TriMesh
 } from './mesh-ops'
+import { getMesh } from './mesh-store'
+import { catmullClark, faceCount, renderArrays, scalePoly, triangulate } from './poly'
+import type { GeoSet, GeoCurves } from './geo/data'
+import { hash } from './geo/eval'
+import { lineBehind, ownPolygons, setFromTriangles } from './geo/given'
+import { readsOf, type GeoJob, type JobShape } from './geo/job'
+import type { GeoResult, GraphWant } from './geo/host'
+import { getGraph } from './geo/store'
 import type { Axis, ModifierData, ObjectData, Vec3 } from './types'
 
 const DEG = Math.PI / 180
@@ -26,6 +34,15 @@ export interface ModifierContext {
   operandObjects(id: string): ObjectData[]
   /** Where an object's true space sits in the scene: its groups, position and turn, not its size. */
   trueFrame(id: string): Matrix4
+  /** Works geometry graphs out and keeps the answers. Without it their steps are left out. */
+  graphs?: {
+    ask(slot: string, want: GraphWant): GeoResult | null
+    now(): { time: number; fps: number }
+    /** A graph step as it is just now: its inputs may be keyframed. */
+    inputs?(o: ObjectData, m: ModifierData): Record<string, unknown> | undefined
+    /** One node's result to show instead of the graph's. */
+    show?(o: ObjectData, m: ModifierData): GeoJob['show']
+  }
 }
 
 export interface ModifierResult {
@@ -85,15 +102,93 @@ function matrixKey(m: Matrix4): string {
   return m.elements.map((v) => (Math.abs(v) < 1e-9 ? '0' : v.toFixed(3))).join(',')
 }
 
+// ── Geometry graphs ────────────────────────────────────────────────────────
+
+/** The last step of the stack that is a graph, among those that count. */
+function lastGraph(mods: ModifierData[]): number {
+  for (let i = mods.length - 1; i >= 0; i--) if (mods[i].kind === 'nodes') return i
+  return -1
+}
+
+/** A graph as the last step keeps its copies and materials; anything after it, or another object, gets one plain mesh. */
+export function graphOnTop(o: ObjectData): ModifierData | undefined {
+  const m = activeModifiers(o).at(-1)
+  return m?.kind === 'nodes' && getGraph(m.graph) ? m : undefined
+}
+
+const slotOf = (o: ObjectData, m: ModifierData, joined: boolean): string => `${o.id}/${m.id}${joined ? '/plain' : ''}`
+export const graphSlot = (o: ObjectData, m: ModifierData): string => slotOf(o, m, false)
+
+/** How much larger the object is now than when its graph was worked out. */
+export function graphScale(o: ObjectData, m: ModifierData): Vector3 {
+  const b = m.base ?? o.size
+  return new Vector3(Math.max(0.5, o.size.w) / Math.max(0.5, b.w), Math.max(0.5, o.size.h) / Math.max(0.5, b.h), Math.max(0.5, o.size.d) / Math.max(0.5, b.d))
+}
+
+/** An object's shape as a graph takes it, by the key of what it is made from. */
+function shapeFor(o: ObjectData, key: string, ctx: ModifierContext, seen: Set<string>, known: (k: string) => boolean): JobShape {
+  if (known(key)) return { key }
+  let set: GeoSet | null = hasModifiers(o) ? null : ownPolygons(o, creaseOf(o))
+  if (!set) {
+    const r = hasModifiers(o) ? evaluateTrue(o, ctx, [], new Set(seen)) : { mesh: baseMesh(o), crease: creaseOf(o) }
+    set = setFromTriangles(r.mesh, r.crease)
+  }
+  const curves: GeoCurves | undefined = lineBehind(o)
+  return { key, set, ...(curves ? { curves } : {}) }
+}
+
+/** The newest answer of a graph step, asking for the right one if that isn't it. */
+export function askGraph(o: ObjectData, m: ModifierData, joined: boolean, ctx: ModifierContext, seen = new Set<string>()): GeoResult | null {
+  const graph = getGraph(m.graph)
+  if (!graph || !ctx.graphs) return null
+  const now = ctx.graphs.now(), show = joined ? undefined : ctx.graphs.show?.(o, m)
+  const given = { ...m.inputs, ...ctx.graphs.inputs?.(o, m) }
+  // The object before this step, at the size the graph works at.
+  const all = o.modifiers ?? [], before: ObjectData = { ...o, size: m.base ?? o.size, modifiers: all.slice(0, all.findIndex((x) => x.id === m.id)) }
+  const reads = readsOf(graph, given), inner = new Set(seen).add(o.id)
+  const selfKey = reads.self ? modifiedKey(before, ctx, new Set(seen)) : 'nothing'
+  const scale = graphScale(o, m), into = ctx.trueFrame(o.id).multiply(new Matrix4().makeScale(scale.x, scale.y, scale.z)).invert()
+  const others = new Map<string, { o: ObjectData; key: string; matrix: Matrix4 }>(), members: Record<string, string[]> = {}
+  for (const id of reads.objects) {
+    members[id] = []
+    for (const x of ctx.operandObjects(id)) {
+      if (inner.has(x.id)) continue
+      members[id].push(x.id)
+      if (!others.has(x.id)) others.set(x.id, { o: x, key: modifiedKey(x, ctx, new Set(inner)), matrix: into.clone().multiply(ctx.trueFrame(x.id)) })
+    }
+  }
+  const time = reads.time ? Math.round(now.time * now.fps) / now.fps : 0
+  const key = hash([
+    m.graph, JSON.stringify(given), selfKey, JSON.stringify(members), ...[...others].map(([id, x]) => `${id}:${x.o.name}:${x.key}:${matrixKey(x.matrix)}`),
+    reads.time ? `${time}@${now.fps}` : '', joined ? 'plain' : '', show ? JSON.stringify(show) : ''
+  ].join('|'))
+  return ctx.graphs.ask(slotOf(o, m, joined), {
+    key, reads,
+    job: (known) => ({
+      key, graph, given, time, fps: now.fps, joined, show, members,
+      self: reads.self ? shapeFor(before, selfKey, ctx, seen, known) : { key: selfKey },
+      objects: [...others].map(([id, x]) => ({ ...shapeFor(x.o, x.key, ctx, inner, known), id, name: x.o.name, matrix: x.matrix.toArray(), size: [x.o.size.w, x.o.size.h, x.o.size.d] as [number, number, number] }))
+    })
+  })
+}
+
 /** Changes exactly when the modified geometry changes: the object, its steps, and every object its booleans use. */
 export function modifiedKey(o: ObjectData, ctx: ModifierContext, seen = new Set<string>()): string {
-  const base = `${geometryKey(o)}|${sizeKey(o)}`
-  const mods = activeModifiers(o)
+  const active = activeModifiers(o), at = ctx.graphs ? lastGraph(active) : -1
+  let base = `${geometryKey(o)}|${sizeKey(o)}`, mods = active
+  if (at >= 0) {
+    // A graph's answer already stands for everything before it.
+    const answer = askGraph(o, active[at], true, ctx, seen)
+    if (answer?.joined) {
+      base = `geo:${answer.key}|${sizeKey(o)}`
+      mods = active.slice(at + 1)
+    }
+  }
   if (!mods.length) return base
   seen.add(o.id)
   const parts = [base, JSON.stringify(mods), needsManifold(o) ? (manifoldNow() ? 'm1' : 'm0') : '']
   for (const m of mods) {
-    if (m.kind !== 'boolean' || !m.object) continue
+    if ((m.kind !== 'boolean' && m.kind !== 'scatter') || !m.object) continue
     for (const other of ctx.operandObjects(m.object)) {
       if (seen.has(other.id)) {
         parts.push(`loop:${other.id}`)
@@ -211,14 +306,25 @@ class Work {
 }
 
 function label(m: ModifierData): string {
-  return m.kind === 'subdivision' ? 'Smoothing' : m.kind[0].toUpperCase() + m.kind.slice(1)
+  return m.kind === 'nodes' ? 'Geometry nodes' : m.kind === 'subdivision' ? 'Smoothing' : m.kind[0].toUpperCase() + m.kind.slice(1)
 }
 
 /** The object with its modifiers, in true space. */
 function evaluateTrue(o: ObjectData, ctx: ModifierContext, issues: string[], seen: Set<string>): { mesh: TriMesh; crease: number } {
   const lib = manifoldNow()
-  const mods = activeModifiers(o)
-  const work = new Work(lib, baseMesh(o), creaseOf(o))
+  let mods = activeModifiers(o)
+  const at = lastGraph(mods), answer = at >= 0 ? askGraph(o, mods[at], true, ctx, seen) : null
+  let work: Work
+  if (answer?.joined) {
+    const k = graphScale(o, mods[at]), { pos, tri, uv, crease, copies } = answer.joined
+    issues.push(...answer.issues)
+    if (copies > 1 && at < mods.length - 1) issues.push(`The ${copies.toLocaleString('en')} copies the graph makes became one mesh, because ${label(mods[at + 1])} comes after it.`)
+    work = new Work(lib, transformMesh({ pos, tri, uv }, new Matrix4().makeScale(k.x, k.y, k.z)), crease)
+    mods = mods.slice(at + 1)
+  } else {
+    if (answer) issues.push(...answer.issues)
+    work = new Work(lib, baseMesh(o), creaseOf(o))
+  }
   seen.add(o.id)
   try {
     for (const m of mods) {
@@ -314,12 +420,66 @@ function applyStep(
       work.setSolid(out)
       return
     }
+    case 'scatter': {
+      if (!m.object) {
+        issues.push('Scatter left out: it has no surface to sit on.')
+        return
+      }
+      const others = ctx.operandObjects(m.object).filter((x) => x.id !== o.id)
+      if (!others.length) {
+        issues.push(`Scatter left out: there is no object or group "${m.object}" on this layer.`)
+        return
+      }
+      const frame = ctx.trueFrame(o.id).invert()
+      const surfaces: TriMesh[] = []
+      for (const other of others) {
+        if (seen.has(other.id)) {
+          issues.push(`Scatter left out ${other.name}: it already uses ${o.name}, which would go round in a circle.`)
+          continue
+        }
+        surfaces.push(transformMesh(operandMesh(other, ctx, issues, seen).mesh, frame.clone().multiply(ctx.trueFrame(other.id))))
+      }
+      if (!surfaces.length) return
+      const piece = work.asMesh()
+      let count = Math.max(1, Math.min(5000, Math.round(m.count ?? 50)))
+      const per = Math.max(1, triCount(piece))
+      if (count * per > MAX_TRIANGLES) {
+        count = Math.max(1, Math.floor(MAX_TRIANGLES / per))
+        issues.push(`Scatter cut to ${count} copies: more would pass ${MAX_TRIANGLES.toLocaleString('en')} triangles.`)
+      }
+      const mats = scatterTransforms(piece, surfaces, count, m)
+      if (!mats.length) {
+        issues.push(m.facing === 'up' ? `Scatter: no face of the surface points up.` : `Scatter: the surface has no area.`)
+        return
+      }
+      work.setMesh(concatMeshes(mats.map((t) => transformMesh(piece, t))))
+      return
+    }
+    case 'nodes':
+      if (!getGraph(m.graph)) issues.push('Geometry nodes left out: the graph is missing.')
+      // Otherwise its answer is on the way, and the shape so far shows until then.
+      return
     case 'solidify': {
       const t = Math.max(0.1, m.thickness ?? 10)
       work.setMesh(solidifyMesh(work.asMesh(), t))
       return
     }
     case 'subdivision': {
+      // A model with creased edges smooths by its own polygons, which know them. Older ones go on as they were.
+      const cage = o.modifiers?.find((x) => x.enabled !== false) === m && !o.deform && o.shape === 'mesh' && o.mesh ? getMesh(o.mesh)?.poly : undefined
+      if (cage?.crease?.w.length) {
+        const own = scalePoly(cage, Math.max(0.5, o.size.w), Math.max(0.5, o.size.h), Math.max(0.5, o.size.d))
+        let steps = Math.max(1, Math.min(4, Math.round(m.levels ?? 2)))
+        while (steps > 0 && faceCount(own) * 2 * 4 ** steps > MAX_TRIANGLES) steps--
+        const fine = catmullClark(own, steps)
+        // Points on a sharp line are doubled so it shades sharp however little it bends, unless a later step needs a closed mesh.
+        const last = activeModifiers(o).length === 1
+        const shown = last ? renderArrays({ ...fine, smooth: 180 }) : null
+        const tri = shown ? Uint32Array.from(shown.indices) : Uint32Array.from(triangulate(fine).corners, (c) => fine.verts[c])
+        work.setMesh({ pos: shown ? shown.positions : Float32Array.from(fine.pos), tri, uv: new Float32Array(tri.length * 2) })
+        work.crease = 89
+        return
+      }
       let mesh = work.asMesh()
       let levels = Math.max(1, Math.min(4, Math.round(m.levels ?? 2)))
       while (levels > 0 && triCount(mesh) * 4 ** levels > MAX_TRIANGLES) levels--
@@ -351,6 +511,80 @@ function applyStep(
   }
 }
 
+/** Seeded random numbers in [0, 1). */
+function mulberry(seed: number): () => number {
+  let a = seed >>> 0
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0
+    let t = a
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+/**
+ * Where each scattered copy goes: points spread over the surfaces by area, each copy
+ * standing on its base (lowest point along y) with y along the face's normal.
+ */
+export function scatterTransforms(piece: TriMesh, surfaces: TriMesh[], count: number, m: Pick<ModifierData, 'seed' | 'scale' | 'turn' | 'facing' | 'align'>): Matrix4[] {
+  // Every face that may hold a copy, with its area so far (a running total to pick from).
+  const faces: { mesh: TriMesh; t: number; at: number }[] = []
+  let total = 0
+  const a = new Vector3(), b = new Vector3(), c = new Vector3(), n = new Vector3()
+  const corner = (mesh: TriMesh, t: number, k: number, out: Vector3): Vector3 => {
+    const i = mesh.tri[t * 3 + k] * 3
+    return out.set(mesh.pos[i], mesh.pos[i + 1], mesh.pos[i + 2])
+  }
+  for (const mesh of surfaces) {
+    for (let t = 0; t < mesh.tri.length / 3; t++) {
+      corner(mesh, t, 0, a)
+      corner(mesh, t, 1, b)
+      corner(mesh, t, 2, c)
+      n.subVectors(b, a).cross(c.sub(a))
+      const area = n.length() / 2
+      if (area < 1e-6) continue
+      if (m.facing === 'up' && n.y / (2 * area) < 0.5) continue
+      total += area
+      faces.push({ mesh, t, at: total })
+    }
+  }
+  if (!faces.length) return []
+  let minY = Infinity
+  for (let i = 1; i < piece.pos.length; i += 3) minY = Math.min(minY, piece.pos[i])
+  if (!Number.isFinite(minY)) minY = 0
+  const rand = mulberry(Math.round(m.seed ?? 1) * 7919 + 17)
+  const [s0, s1] = m.scale ?? [0.7, 1.3]
+  const turn = ((m.turn ?? 360) * Math.PI) / 180
+  const up = new Vector3(0, 1, 0), q = new Quaternion(), spin = new Quaternion(), p = new Vector3()
+  const out: Matrix4[] = []
+  for (let i = 0; i < count; i++) {
+    // Binary search the running total for a face, then a uniform point on it.
+    const r = rand() * total
+    let lo = 0, hi = faces.length - 1
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      if (faces[mid].at < r) lo = mid + 1
+      else hi = mid
+    }
+    const f = faces[lo]
+    corner(f.mesh, f.t, 0, a)
+    corner(f.mesh, f.t, 1, b)
+    corner(f.mesh, f.t, 2, c)
+    let u = rand(), v = rand()
+    if (u + v > 1) [u, v] = [1 - u, 1 - v]
+    p.copy(a).addScaledVector(b.clone().sub(a), u).addScaledVector(c.clone().sub(a), v)
+    n.subVectors(b, a).cross(c.sub(a)).normalize()
+    if (m.align === false) q.identity()
+    else q.setFromUnitVectors(up, n)
+    spin.setFromAxisAngle(up, (rand() - 0.5) * turn)
+    const k = s0 + (s1 - s0) * rand()
+    // Turned and sized about its base, then set on the point.
+    out.push(new Matrix4().compose(p, q.clone().multiply(spin), new Vector3(k, k, k)).multiply(new Matrix4().makeTranslation(0, -minY, 0)))
+  }
+  return out
+}
+
 function operandMesh(o: ObjectData, ctx: ModifierContext, issues: string[], seen: Set<string>): { mesh: TriMesh; crease: number } {
   if (!hasModifiers(o)) return { mesh: baseMesh(o), crease: creaseOf(o) }
   const key = modifiedKey(o, ctx)
@@ -371,13 +605,14 @@ export function modifiedGeometry(o: ObjectData, ctx: ModifierContext): ModifierR
   return { geometry, issues }
 }
 
-/** Every object the object's booleans use, directly or through other booleans. */
+/** Every object the object's booleans, scatters and graphs use, directly or through other steps. */
 export function booleanSources(o: ObjectData, ctx: ModifierContext): Set<string> {
   const out = new Set<string>()
   const walk = (x: ObjectData): void => {
     for (const m of activeModifiers(x)) {
-      if (m.kind !== 'boolean' || !m.object) continue
-      for (const other of ctx.operandObjects(m.object)) {
+      const graph = m.kind === 'nodes' ? getGraph(m.graph) : undefined
+      const used = graph ? readsOf(graph, m.inputs ?? {}).objects : (m.kind === 'boolean' || m.kind === 'scatter') && m.object ? [m.object] : []
+      for (const other of used.flatMap((id) => ctx.operandObjects(id))) {
         if (out.has(other.id) || other.id === o.id) continue
         out.add(other.id)
         walk(other)

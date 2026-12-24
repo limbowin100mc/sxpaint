@@ -13,16 +13,18 @@ import { editor, type StageInterceptor, type ToolPointer } from '../engine/edito
 import { clamp, newId, type Point } from '../engine/geom'
 import type { Layer } from '../engine/layer'
 import { ui } from '../state/store'
+import { whenAtRest } from '../ui/rest'
 import { DEFAULT_EASE, type EaseId } from './easing'
 import {
-  CAM_DEFS, EFFECTS, FPS_OPTIONS, MAX_DURATION, OBJ_DEFS, SCENE_DEFS, cloneDocMotion, cloneMotion, defaultParams,
-  effectDef, emptyMotion, isEmptyMotion, isPropId, newKeyframe, parseChannel, propDef, propValue, sampleTrack, trackTimes,
+  CAM_DEFS, EFFECTS, FPS_OPTIONS, GRAPH_DEF, MAX_DURATION, OBJ_DEFS, SCENE_DEFS, SHAPE_DEF, cloneDocMotion, cloneMotion, defaultParams,
+  channelAt, effectDef, emptyMotion, isEmptyMotion, setDriverHost, isPropId, newKeyframe, parseChannel, propDef, propValue, sampleTrack, trackTimes,
   type CamProp, type Channel, type ChannelDef, type DocMotion, type Effect, type EffectType, type Keyframe, type LayerMotion,
   type MotionPath, type PropId, type Tracks
 } from './model'
 import { pathStart, pointOnPath, smoothPathData } from './path'
 import { presetById } from './presets'
 import { contentBounds, pivotOf } from './render'
+import { sequenceEnd } from './sequence'
 
 // ── UI state ──────────────────────────────────────────────────────────────
 
@@ -44,6 +46,10 @@ export interface MotionUi {
   rev: number
   /** Drawing a motion path on the canvas: who will travel along it. */
   drawingPath: { layerId: string; objectId?: string } | null
+  /** The timeline shows value curves (the graph editor) instead of keyframe rows. */
+  graph: boolean
+  /** Channels hidden in the graph editor, by layer id and channel. */
+  graphHidden: Record<string, boolean>
 }
 
 export const useMotion = create<MotionUi>()(
@@ -57,9 +63,11 @@ export const useMotion = create<MotionUi>()(
       selected: [],
       folded: {},
       rev: 0,
-      drawingPath: null
+      drawingPath: null,
+      graph: false,
+      graphHidden: {}
     }),
-    { name: 'sxpaint-motion', version: 1, partialize: (s) => ({ autoKey: s.autoKey, height: s.height }) }
+    { name: 'sxpaint-motion', version: 1, partialize: (s) => ({ autoKey: s.autoKey, height: s.height, graph: s.graph }) }
   )
 )
 
@@ -83,7 +91,7 @@ export interface ChannelSource {
 
 const sources: Partial<Record<Channel['kind'], ChannelSource>> = {}
 
-export function registerChannelSource(kind: 'obj' | 'scene' | 'fx', src: ChannelSource): void {
+export function registerChannelSource(kind: 'obj' | 'scene' | 'fx' | 'shape' | 'geo', src: ChannelSource): void {
   sources[kind] = src
 }
 
@@ -102,12 +110,17 @@ export function channelInfo(owner: Owner, key: string): ChannelDef {
   const extra = sources[ch.kind]?.def?.(owner, ch) ?? {}
   if (ch.kind === 'obj') return { id: key, ...OBJ_DEFS[ch.prop], ...extra }
   if (ch.kind === 'scene') return { id: key, ...SCENE_DEFS[ch.prop], ...extra }
+  if (ch.kind === 'shape') return { id: key, ...SHAPE_DEF, ...extra }
+  if (ch.kind === 'geo') return { id: key, ...GRAPH_DEF, ...extra }
   return { id: key, label: ch.param, unit: '', rest: 0, min: -1e6, max: 1e6, step: 0.01, display: 1, ...extra }
 }
 
 // ── Time ──────────────────────────────────────────────────────────────────
 
 export const doc = (): DocMotion => editor.motion
+
+/** How far the playhead goes: the animation, or the sequence when it runs longer. */
+export const span = (): number => Math.max(doc().duration, sequenceEnd(doc().sequence))
 
 export function snapTime(t: number): number {
   const fps = doc().fps
@@ -117,9 +130,12 @@ export function snapTime(t: number): number {
 /** Two times on the same frame. */
 const sameFrame = (a: number, b: number): boolean => Math.abs(a - b) < 0.5 / doc().fps
 
+/** The playhead, seconds. */
+export const currentTime = (): number => st().time
+
 export function setTime(t: number, snap = false): void {
-  let v = clamp(t, 0, doc().duration)
-  if (snap) v = clamp(snapTime(v), 0, doc().duration)
+  let v = clamp(t, 0, span())
+  if (snap) v = clamp(snapTime(v), 0, span())
   if (st().open) {
     editor.animTime = v
     editor.invalidate()
@@ -133,7 +149,7 @@ let last = 0
 function tick(now: number): void {
   const dt = Math.min(0.25, Math.max(0, (now - last) / 1000))
   last = now
-  const d = doc().duration
+  const d = span()
   let t = st().time + dt
   if (t >= d) {
     if (doc().loop && d > 0) t %= d
@@ -151,7 +167,7 @@ export function play(): void {
   if (st().playing) return
   if (!st().open) openMotion()
   commit()
-  if (st().time >= doc().duration - 1e-6) setTime(0)
+  if (st().time >= span() - 1e-6) setTime(0)
   useMotion.setState({ playing: true })
   last = performance.now()
   raf = requestAnimationFrame(tick)
@@ -223,7 +239,7 @@ export function openMotion(): void {
   editor.commitPending()
   keepPictureInView()
   useMotion.setState({ open: true })
-  editor.animTime = clamp(st().time, 0, doc().duration)
+  editor.animTime = clamp(st().time, 0, span())
   editor.stageInterceptor = grip
   editor.invalidate()
   editor.emit('motion')
@@ -272,7 +288,7 @@ export function changed(): void {
   const valid = new Set(allKeyIds())
   const selected = st().selected.filter((id) => valid.has(id))
   useMotion.setState((s) => ({ rev: s.rev + 1, selected }))
-  if (st().time > doc().duration) setTime(doc().duration)
+  if (st().time > span()) setTime(span())
   editor.invalidate()
   editor.emit('motion')
 }
@@ -289,7 +305,7 @@ function record(label: string, before: Snap): void {
   })
 }
 
-let session: { label: string; before: Snap; timer: number } | null = null
+let session: { label: string; before: Snap; stop: () => void } | null = null
 
 /**
  * Starts (or continues) an edit gesture such as a slider drag; it becomes one
@@ -297,19 +313,19 @@ let session: { label: string; before: Snap; timer: number } | null = null
  */
 export function begin(label: string): void {
   if (session && session.label === label) {
-    clearTimeout(session.timer)
-    session.timer = window.setTimeout(commit, 700)
+    session.stop()
+    session.stop = whenAtRest(commit, 700)
     return
   }
   commit()
-  session = { label, before: snap(), timer: window.setTimeout(commit, 700) }
+  session = { label, before: snap(), stop: whenAtRest(commit, 700) }
 }
 
 export function commit(): void {
   const s = session
   if (!s) return
   session = null
-  clearTimeout(s.timer)
+  s.stop()
   record(s.label, s.before)
 }
 
@@ -363,6 +379,18 @@ function tidy(): void {
       }
       if (Object.keys(m.objPaths).length === 0) delete m.objPaths
     }
+    if (m.strips) {
+      // A strip whose rig is gone plays nothing.
+      m.strips = m.strips.filter((s) => !rigSource || rigSource(l, s.rig) !== null)
+      if (!m.strips.length) delete m.strips
+    }
+    if (m.drivers) {
+      for (const key of Object.keys(m.drivers)) {
+        const ch = parseChannel(key)
+        if (!ch || (ch.kind !== 'prop' && sources[ch.kind] && sources[ch.kind]!.get(l, ch) === undefined)) delete m.drivers[key]
+      }
+      if (Object.keys(m.drivers).length === 0) delete m.drivers
+    }
     if (isEmptyMotion(m) && !m.tile) l.motion = null
   }
   const cam = doc().camera
@@ -392,6 +420,12 @@ function staticValue(owner: Owner, key: string): number {
 }
 
 export function valueAt(owner: Owner, key: string, t = st().time): number {
+  if (owner?.motion?.drivers?.[key]) return channelAt(owner.motion, key, t, rawValueAt(owner, key, t))
+  return rawValueAt(owner, key, t)
+}
+
+/** The keyed or resting value, before any driver. */
+function rawValueAt(owner: Owner, key: string, t: number): number {
   const keys = tracksOf(owner, false)?.[key]
   if (keys?.length) return sampleTrack(keys, t)
   return staticValue(owner, key)
@@ -500,10 +534,35 @@ export function addKeys(owner: Owner, keys: KeyInput[]): void {
 }
 
 /** Removes every channel of a layer whose key starts with `prefix` (call inside an edit). */
+/** The driver expression of a channel, if it has one. */
+export function driverOf(owner: Owner, key: string): string | undefined {
+  return owner?.motion?.drivers?.[key]
+}
+
+/** Where a 3D layer's rigs come from: bone ids by lower-case name (three/channels.ts). */
+let rigSource: ((layer: Layer, rig: string) => Record<string, string> | null) | null = null
+
+export function registerRigSource(fn: (layer: Layer, rig: string) => Record<string, string> | null): void {
+  rigSource = fn
+}
+
+export function rigBones(layer: Layer, rig: string): Record<string, string> | null {
+  return rigSource ? rigSource(layer, rig) : null
+}
+
+/** Sets (or with null removes) a channel's driver expression. Check it with checkExpr first. */
+export function setDriver(layer: Layer, key: string, src: string | null): void {
+  edit(src ? 'Set driver' : 'Remove driver', () => {
+    if (src) (ensure(layer).drivers ??= {})[key] = src
+    else if (layer.motion?.drivers) delete layer.motion.drivers[key]
+  })
+}
+
 export function dropChannels(layer: Layer, prefix: string): void {
   const m = layer.motion
   if (!m) return
   for (const k of Object.keys(m.tracks)) if (k.startsWith(prefix)) delete m.tracks[k]
+  if (m.drivers) for (const k of Object.keys(m.drivers)) if (k.startsWith(prefix)) delete m.drivers[k]
 }
 
 export function selectKeys(ids: string[], additive = false): void {
@@ -567,6 +626,32 @@ export function dragKeys(dt: number): void {
     sortKeys(hit.keys)
   }
   changed()
+}
+
+/** Graph editor drag: keys move in time and value; `dv` gives the value change per channel. */
+let valueOrigin: Map<string, number> | null = null
+
+export function startGraphDrag(ids: string[]): void {
+  startKeyDrag(ids)
+  valueOrigin = new Map()
+  for (const id of ids) {
+    const hit = findKey(id)
+    if (hit) valueOrigin.set(id, hit.key.v)
+  }
+}
+
+export function dragGraph(dt: number, dv: (channel: string) => number): void {
+  if (!dragOrigin || !valueOrigin) return
+  for (const [id, v0] of valueOrigin) {
+    const hit = findKey(id)
+    if (hit) hit.key.v = v0 + dv(hit.channel)
+  }
+  dragKeys(dt)
+}
+
+export function endGraphDrag(): void {
+  valueOrigin = null
+  endKeyDrag()
 }
 
 export function endKeyDrag(): void {
@@ -1015,6 +1100,19 @@ export function installMotion(): void {
   if (installed) return
   installed = true
   editor.beforeHistoryMove = commit
+  setDriverHost({
+    doc: () => editor.motion,
+    rest: (m, key) => {
+      const ch = parseChannel(key)
+      const l = editor.layers.find((x) => x.motion === m)
+      if (!ch || !l || ch.kind === 'prop') return undefined
+      return sources[ch.kind]?.get(l, ch)
+    },
+    bones: (m, rig) => {
+      const l = editor.layers.find((x) => x.motion === m)
+      return l && rigSource ? rigSource(l, rig) : null
+    }
+  })
   editor.on('motion', () => {
     // A new or reopened document: keep the playhead inside its timeline and
     // the canvas showing the playhead's moment.

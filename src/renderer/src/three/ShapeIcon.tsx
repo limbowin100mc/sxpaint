@@ -99,6 +99,13 @@ const PATHS: Record<ShapeId, ReactNode> = {
       <path d="M4 12.5c3.5 2.2 6 .6 8-3.5s4.5-5.7 8-3.5" />
       <path d="M4 12.5v5M20 5.5v5" />
     </>
+  ),
+  mesh: (
+    <>
+      <path d="M12 3 4 7.5v9L12 21l8-4.5v-9z" />
+      <path d="M4 7.5 12 12l8-4.5M12 12v9" />
+      <path d="M8 5.3 16 9.7M16 5.3 8 9.7" />
+    </>
   )
 }
 

@@ -5,6 +5,8 @@ import { Matrix4, Vector3 } from 'three'
 import { newId } from '../engine/geom'
 import { loadManifold } from './manifold'
 import { ensureScene, makeDoodle, makeSweep, primaryHex, sweepAnchor, turned } from './objects'
+import { cleanInputs, readGraph } from './geo/edit'
+import { addGraph, getGraph } from './geo/store'
 import { mapCurve } from './modifiers'
 import { sampleCurve } from './curves'
 import { fitParts, outlineFont, loadPicture, svgParts, textParts, traceParts, type OutlinePart, type TraceOptions } from './outlines'
@@ -18,7 +20,9 @@ export const MODIFIER_KINDS: { id: ModifierKind; label: string }[] = [
   { id: 'mirror', label: 'Mirror' },
   { id: 'solidify', label: 'Solidify' },
   { id: 'subdivision', label: 'Smooth' },
-  { id: 'bevel', label: 'Bevel' }
+  { id: 'bevel', label: 'Bevel' },
+  { id: 'scatter', label: 'Scatter' },
+  { id: 'nodes', label: 'Geometry nodes' }
 ]
 export const RECIPES = ['coin-edge', 'engrave', 'emboss'] as const
 export type Recipe = (typeof RECIPES)[number]
@@ -47,6 +51,14 @@ export interface ModifierSpec {
   levels?: number
   sharp?: number | null
   width?: number
+  seed?: number
+  scale?: [number, number]
+  turn?: number
+  facing?: 'all' | 'up'
+  /** nodes: a graph, the name of one in the picture, or a ready-made one, and what its sliders are set to. */
+  graph?: unknown
+  ready?: string
+  inputs?: Record<string, unknown>
   /** Where in the stack: 0 first. Default last. */
   index?: number
   // Recipes.
@@ -161,6 +173,53 @@ export function modifierFrom(scene: SceneLayer, o: ObjectData, spec: ModifierSpe
         m.sharp = spec.sharp
       }
       break
+    case 'scatter':
+      if (spec.object !== undefined) {
+        const ref = String(spec.object)
+        if (ref === o.id) throw new Error('A scatter can\'t sit on the object it copies.')
+        const kind = scene.nodeKind(ref)
+        if (kind !== 'object' && kind !== 'group') throw new Error(`There is no object or group "${ref}" on the same 3D layer as ${o.name}.`)
+        if (kind === 'group' && scene.descendants(ref).includes(o.id)) throw new Error(`${o.name} is inside that group, so it can't be the surface.`)
+        m.object = ref
+      }
+      if (!m.object) throw new Error('A scatter needs object: the id of the object or group whose surface the copies sit on.')
+      if (spec.count !== undefined) {
+        if (!isNum(spec.count) || spec.count < 1 || spec.count > 5000) throw new Error('count must be 1 to 5000.')
+        m.count = Math.round(spec.count)
+      }
+      m.count ??= 60
+      if (spec.seed !== undefined) {
+        if (!isNum(spec.seed)) throw new Error('seed must be a whole number.')
+        m.seed = Math.round(spec.seed)
+      }
+      if (spec.scale !== undefined) {
+        if (!Array.isArray(spec.scale) || spec.scale.length !== 2 || !spec.scale.every((v) => isNum(v) && v > 0 && v <= 20) || spec.scale[0] > spec.scale[1]) throw new Error('scale must be [min, max], each above 0 and at most 20, min first.')
+        m.scale = [spec.scale[0], spec.scale[1]]
+      }
+      if (spec.turn !== undefined) {
+        if (!isNum(spec.turn) || spec.turn < 0 || spec.turn > 360) throw new Error('turn must be 0 to 360 degrees.')
+        m.turn = spec.turn
+      }
+      if (spec.facing !== undefined) {
+        if (spec.facing !== 'all' && spec.facing !== 'up') throw new Error('facing must be all or up.')
+        if (spec.facing === 'all') delete m.facing
+        else m.facing = 'up'
+      }
+      if (spec.align !== undefined) {
+        if (spec.align) delete m.align
+        else m.align = false
+      }
+      break
+    case 'nodes': {
+      if (!m.graph || spec.graph !== undefined || spec.ready !== undefined) {
+        const g = readGraph(spec)
+        m.graph = addGraph(g)
+        if (m.inputs) m.inputs = Object.fromEntries(Object.entries(m.inputs).filter(([k]) => g.inputs.some((p) => p.name === k)))
+      }
+      m.base ??= { ...o.size }
+      if (spec.inputs) m.inputs = { ...m.inputs, ...cleanInputs(getGraph(m.graph)!, spec.inputs) }
+      break
+    }
     case 'bevel':
       if (spec.width !== undefined) m.width = pos(spec.width, 'width')
       m.width ??= Math.max(1, Math.round(Math.min(o.size.w, o.size.h, o.size.d) * 0.04))

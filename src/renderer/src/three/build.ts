@@ -3,12 +3,14 @@
 // data (rounded edges, lathes, sweeps, explicit doodle bevels, bends) is built
 // here at its true size, then normalised so the mesh scale is the object size.
 
+import { keyedGeometry, restWeights } from './shapekeys'
 import {
   Box3, BoxGeometry, BufferAttribute, BufferGeometry, CatmullRomCurve3, ExtrudeGeometry, LatheGeometry, Path,
   Quaternion, Shape, Vector2, Vector3
 } from 'three'
 import { toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import { buildPrimitive, doodleGeometry, doodleOptions, primitiveGeometry } from './geometry'
+import { meshGeometry } from './mesh-store'
 import type { DeformData, ObjectData, PrimitiveShape, Vec2 } from './types'
 
 const DEG = Math.PI / 180
@@ -22,10 +24,14 @@ const ROUND_SHAPES = new Set(['cube', 'cylinder', 'cone', 'tube', 'hemisphere'])
 /** True when the object uses the shared, size-independent geometry of its shape. */
 function isPlain(o: ObjectData): boolean {
   if (o.shape === 'lathe' || o.shape === 'sweep') return false
+  if (o.shape === 'mesh') return !hasDeform(o.deform)
   if (hasDeform(o.deform)) return false
   if (o.shape === 'doodle') return o.bevel === undefined && !((o.round ?? 0) > 0.05)
   return !((o.round ?? 0) > 0.05 && ROUND_SHAPES.has(o.shape))
 }
+
+/** A plain cube without the usual soft edges. */
+const isSharp = (o: ObjectData): boolean => o.shape === 'cube' && !!o.sharp
 
 function hashPoints(pts: { x: number; y: number; z?: number }[] | undefined, seed = 0): number {
   let h = seed | 0
@@ -35,6 +41,7 @@ function hashPoints(pts: { x: number; y: number; z?: number }[] | undefined, see
 
 /** Changes exactly when the object needs new geometry. */
 export function geometryKey(o: ObjectData): string {
+  if (o.shape === 'mesh') return `mesh:${o.mesh ?? ''}|${hasDeform(o.deform) ? `${sizeKey(o)}|${JSON.stringify(o.deform)}` : ''}${o.shapeKeys?.length ? `|sk:${o.shapeKeys.filter((k) => Math.abs(k.value) > 1e-6).map((k) => `${k.mesh}=${k.value.toFixed(4)}`).join(',')}` : ''}`
   if (o.shape === 'doodle') {
     let hash = hashPoints(o.points)
     for (const hole of o.holes ?? []) hash = hashPoints(hole, (hash * 31 + hole.length) | 0)
@@ -42,7 +49,7 @@ export function geometryKey(o: ObjectData): string {
     if (isPlain(o)) return base
     return `${base}|${o.bevel ?? ''}|${o.round ?? ''}|${sizeKey(o)}|${JSON.stringify(o.deform ?? null)}`
   }
-  if (isPlain(o)) return o.shape
+  if (isPlain(o)) return isSharp(o) ? 'cube|sharp' : o.shape
   const data =
     o.shape === 'lathe'
       ? `${hashPoints(o.profile)}:${o.profile?.length ?? 0}:${o.smooth ? 1 : 0}`
@@ -440,7 +447,7 @@ function doodleBuilt(o: ObjectData, dense: boolean): BufferGeometry {
  * flat faces (a doodle's front) can curve. Edges are always cut at their
  * middle, so neighbouring triangles agree and no gaps open.
  */
-function subdivide(geo: BufferGeometry, maxEdge: number): BufferGeometry {
+export function subdivide(geo: BufferGeometry, maxEdge: number): BufferGeometry {
   const src = geo.index ? geo.toNonIndexed() : geo
   const pos = src.getAttribute('position'), uvAttr = src.getAttribute('uv')
   type V = [number, number, number, number, number]
@@ -564,11 +571,28 @@ function planarUv(geo: BufferGeometry, box: Box3): void {
  * Shared geometries carry `userData.shared` and must not be disposed.
  */
 export function objectGeometry(o: ObjectData): BufferGeometry {
+  if (o.shape === 'mesh') {
+    const shared = keyedGeometry(o, restWeights(o)) ?? meshGeometry(o.mesh)
+    if (!hasDeform(o.deform)) return shared
+    // Bending works on the real size: scale the unit mesh out, cut it finer, bend, and fit it back.
+    const { w, h, d } = o.size
+    let geo = shared.clone()
+    geo.userData = {}
+    geo.scale(w, h, d)
+    const box = new Box3(new Vector3(-w / 2, -h / 2, -d / 2), new Vector3(w / 2, h / 2, d / 2))
+    const fine = subdivide(geo, Math.max(2, Math.max(w, h) / 64))
+    if (fine !== geo) geo.dispose()
+    geo = fine
+    if (!geo.getAttribute('normal')) geo.computeVertexNormals()
+    deformGeometry(geo, o.deform!, box)
+    return normalizeBy(geo, box)
+  }
   if (isPlain(o)) {
     if (o.shape === 'doodle') {
       const pts = o.points && o.points.length >= 3 ? o.points : [{ x: -50, y: -50 }, { x: 50, y: -50 }, { x: 0, y: 50 }]
       return doodleGeometry(pts, o.edge ?? 'soft', o.holes)
     }
+    if (isSharp(o)) return new BoxGeometry(1, 1, 1)
     return primitiveGeometry(o.shape as PrimitiveShape)
   }
   const dense = hasDeform(o.deform)

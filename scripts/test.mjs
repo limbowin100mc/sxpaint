@@ -13,7 +13,8 @@ import { fileURLToPath } from 'node:url'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const srcDir = join(root, 'tests', 'unit')
-const outDir = join(root, '.test', 'unit')
+// SXPAINT_TEST_OUT: an output folder of its own, so runs side by side don't clear each other's.
+const outDir = join(root, '.test', `unit${process.env.SXPAINT_TEST_OUT ?? ''}`)
 const filter = process.argv[2] ?? ''
 
 const files = readdirSync(srcDir).filter((f) => f.endsWith('.test.ts') && f.includes(filter))
@@ -34,7 +35,16 @@ await build({
   packages: 'external',
   alias: { '@shared': join(root, 'src', 'shared'), '@': join(root, 'src', 'renderer', 'src') },
   define: { 'import.meta.env.ROOT': JSON.stringify(root) },
-  logLevel: 'warning'
+  logLevel: 'warning',
+  // Workers and files only the app's own build can load: nothing a unit test runs.
+  loader: { '.css': 'empty' },
+  plugins: [{
+    name: 'app-only',
+    setup(b) {
+      b.onResolve({ filter: /\?(worker|url|raw)/ }, (a) => ({ path: a.path, namespace: 'app-only' }))
+      b.onLoad({ filter: /.*/, namespace: 'app-only' }, () => ({ contents: 'export default class {}' }))
+    }
+  }]
 })
 
 const run = spawnSync(process.execPath, ['--test', ...files.map((f) => join(outDir, f.replace(/\.ts$/, '.mjs')))], {

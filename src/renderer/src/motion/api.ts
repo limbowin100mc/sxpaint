@@ -10,13 +10,19 @@ import type { Layer } from '../engine/layer'
 import { fxDef } from '../fx/defs'
 import { renderFrame } from '../fx/compose'
 import { EASES, isEase, type EaseId } from './easing'
-import { exportAnimation, formatSupported, frameTimes, type AnimFormat } from './export'
+import { checkExpr } from './expr'
+import { exportAnimation, formatSupported, frameTimes, lastExportHadSound, type AnimFormat } from './export'
+import { beatAt } from './audio'
+import { mixPlan } from './sequence'
+import { exportLength, sequenceOn } from './sequence-play'
 import {
   CAM_DEFS, CAM_PROPS, EFFECTS, FPS_OPTIONS, MAX_DURATION, OBJ_DEFS, OBJ_PROPS, PROPS, PROP_IDS, SCENE_DEFS, SCENE_PROPS,
-  effectDef, fxKey, isPropId, objKey, parseChannel, sceneKey, type EffectType, type MotionPath, type ObjProp, type PropId,
+  effectDef, fxKey, isPropId, objKey, parseChannel, sceneKey, shapeKey, type EffectType, type MotionPath, type ObjProp, type PropId,
   type SceneProp
 } from './model'
 import * as M from './motion'
+import { graphChannels } from '../three/channels'
+import type { ObjectData } from '../three/types'
 import { checkCancelled, type JobContext } from '../engine/jobs'
 import { isValidPath, smoothPathData } from './path'
 import { PRESETS } from './presets'
@@ -68,7 +74,8 @@ export function describeLayer(l: Layer): Record<string, unknown> | null {
     ...(m.path ? { path: m.path } : {}),
     ...(m.objPaths ? { object_paths: m.objPaths } : {}),
     ...(m.pivot ? { pivot: m.pivot } : {}),
-    ...(m.parallax !== undefined ? { parallax: m.parallax } : {})
+    ...(m.parallax !== undefined ? { parallax: m.parallax } : {}),
+    ...(m.drivers && Object.keys(m.drivers).length ? { drivers: m.drivers } : {})
   }
 }
 
@@ -117,12 +124,33 @@ export function animationVocabulary(): Record<string, unknown> {
 }
 
 interface KeyInput {
+  shape_key?: unknown
+  input?: unknown
+  step?: unknown
   property?: unknown
   time?: unknown
+  beat?: unknown
   value?: unknown
   easing?: unknown
   object?: unknown
   effect?: unknown
+}
+
+/**
+ * A keyframe's time: seconds, or `beat` (from 0, fractional) on the
+ * soundtrack's beats, which is how motion is cut to the music.
+ */
+function keyTime(k: { time?: unknown; beat?: unknown }, where: string): number {
+  let t: number
+  if (k.beat !== undefined) {
+    if (k.time !== undefined) fail(`${where}: give time or beat, not both.`)
+    const b = num(k.beat, `${where}.beat`)
+    const at = beatAt(b)
+    if (at === null) fail(`${where}.beat needs a soundtrack with beats (soundtrack { path }).`)
+    t = Math.round(at! * 1000) / 1000
+  } else t = num(k.time, `${where}.time`)
+  if (t < 0 || t > MAX_DURATION) fail(`${where}.time must be between 0 and ${MAX_DURATION} seconds${k.beat !== undefined ? ` (beat ${String(k.beat)} falls at ${t} s)` : ''}.`)
+  return t
 }
 
 interface LoopInput {
@@ -133,6 +161,7 @@ interface LoopInput {
 interface PresetInput {
   name?: unknown
   time?: unknown
+  beat?: unknown
   duration?: unknown
 }
 
@@ -151,9 +180,30 @@ interface PathInput {
 const OBJ_ALIASES: Record<string, ObjProp> = { rotation: 'rotation_z', depth: 'z', spin: 'rotation_z', turn: 'rotation_y', tilt: 'rotation_x' }
 
 /** Turns one keyframe input into a channel key on this layer. */
-function channelFor(layer: Layer, k: KeyInput, i: number): string {
-  const where = `keyframes[${i}]`
+function channelFor(layer: Layer, k: KeyInput, i: number, list = 'keyframes'): string {
+  const where = `${list}[${i}]`
   const prop = String(k.property ?? '')
+  if (k.shape_key !== undefined && k.shape_key !== null && k.shape_key !== '') {
+    const obj = String(k.object ?? '')
+    if (!obj) fail(`${where}: shape_key needs "object", the model it belongs to.`)
+    const s = layer.scene as unknown as { getObject?: (id: string) => { name: string; shapeKeys?: { id: string; name: string }[] } | undefined } | null
+    const o = s?.getObject?.(obj)
+    if (!o) fail(`${where}: there is no 3D object "${obj}" on layer "${layer.name}".`)
+    const ref = String(k.shape_key)
+    const key = o!.shapeKeys?.find((x) => x.id === ref) ?? o!.shapeKeys?.find((x) => x.name.toLowerCase() === ref.toLowerCase())
+    if (!key) fail(`${where}: "${o!.name}" has no shape key "${ref}" (${o!.shapeKeys?.map((x) => x.name).join(', ') || 'none: make one with sculpt_3d shape_key'}).`)
+    return shapeKey(obj, key!.id)
+  }
+  if (k.input !== undefined && k.input !== null && k.input !== '') {
+    const obj = String(k.object ?? '')
+    if (!obj) fail(`${where}: input needs "object", the one with the geometry graph.`)
+    const o = (layer.scene as unknown as { getObject?: (id: string) => ObjectData | undefined } | null)?.getObject?.(obj)
+    if (!o) fail(`${where}: there is no 3D object "${obj}" on layer "${layer.name}".`)
+    const plain = (s: string): string => s.toLowerCase().replace(/[\s_-]/g, '')
+    const all = graphChannels(o!).filter((c) => !k.step || c.key.split(':')[2] === k.step), hit = all.find((c) => plain(c.name) === plain(String(k.input)))
+    if (!hit) fail(`${where}: the geometry nodes of "${o!.name}" have no input "${String(k.input)}" to key (${all.map((c) => c.name).join(', ') || 'none'}).`)
+    return hit!.key
+  }
   if (k.object !== undefined && k.object !== null && k.object !== '') {
     if (layer.kind !== '3d') fail(`${where}: "${layer.name}" is not a 3D layer, so it has no object "${String(k.object)}".`)
     const p = (OBJ_ALIASES[prop] ?? prop) as ObjProp
@@ -180,9 +230,9 @@ function channelFor(layer: Layer, k: KeyInput, i: number): string {
 }
 
 function layerHasObject(layer: Layer, id: string): boolean {
-  const s = layer.scene as unknown as { hasObject?: (id: string) => boolean; getGroup?: (id: string) => unknown } | null
-  // Groups animate like objects: position, turn, scale and opacity.
-  return !!s?.hasObject?.(id) || !!s?.getGroup?.(id)
+  const s = layer.scene as unknown as { hasObject?: (id: string) => boolean; getGroup?: (id: string) => unknown; getBone?: (id: string) => unknown } | null
+  // Groups animate like objects: position, turn, scale and opacity; bones take their pose.
+  return !!s?.hasObject?.(id) || !!s?.getGroup?.(id) || !!s?.getBone?.(id)
 }
 
 function parsePath(layer: Layer, raw: PathInput, shift: number): { path: MotionPath; object?: string } {
@@ -223,8 +273,7 @@ function animateOne(layer: Layer, p: Params, shift: number, notes: string[]): vo
   // Validate everything before changing anything.
   const parsedKeys = keys.map((k, i) => {
     const key = channelFor(layer, k, i)
-    const t = num(k.time, `keyframes[${i}].time`)
-    if (t < 0 || t > MAX_DURATION) fail(`keyframes[${i}].time must be between 0 and ${MAX_DURATION} seconds.`)
+    const t = keyTime(k, `keyframes[${i}]`)
     return { key, t: t + shift, v: num(k.value, `keyframes[${i}].value`), ease: ease(k.easing, `keyframes[${i}].easing`) }
   })
   const parsedLoops = loops.map((l, i) => {
@@ -250,7 +299,7 @@ function animateOne(layer: Layer, p: Params, shift: number, notes: string[]): vo
     if (!PRESETS.some((x) => x.id === name)) fail(`presets[${i}].name "${name}" is unknown. Use one of: ${PRESETS.map((x) => x.id).join(', ')}.`)
     return {
       name,
-      time: (pr.time === undefined ? M.useMotion.getState().time : num(pr.time, `presets[${i}].time`)) + shift,
+      time: (pr.time === undefined && pr.beat === undefined ? M.useMotion.getState().time : keyTime(pr, `presets[${i}]`)) + shift,
       duration: pr.duration === undefined ? undefined : num(pr.duration, `presets[${i}].duration`)
     }
   })
@@ -263,9 +312,22 @@ function animateOne(layer: Layer, p: Params, shift: number, notes: string[]): vo
     pivot = { x: num(pv.x, 'pivot.x'), y: num(pv.y, 'pivot.y') }
   }
   const parallax = p.parallax === undefined ? undefined : num(p.parallax, 'parallax')
+  const drivers = (p.drivers ?? []) as (KeyInput & { expression?: unknown })[]
+  if (!Array.isArray(drivers)) fail('drivers must be an array.')
+  const parsedDrivers = drivers.map((d, i) => {
+    const key = channelFor(layer, d, i, 'drivers')
+    if (d.expression === null || d.expression === '') return { key, src: null }
+    if (typeof d.expression !== 'string') return fail(`drivers[${i}].expression must be text such as "sin(t * 2) * 30", or null to remove the driver.`)
+    const bad = checkExpr(d.expression)
+    if (bad) fail(`drivers[${i}].expression: ${bad}`)
+    for (const m of d.expression.matchAll(/ch\(\s*['"]([^'"]+)['"]\s*\)/g)) {
+      if (!parseChannel(m[1])) fail(`drivers[${i}].expression reads ch('${m[1]}'), which is not a channel. Use a layer property (x, rotation), obj:<object id>:<property> or scene:<property>.`)
+    }
+    return { key, src: d.expression }
+  })
   const nothing = !parsedKeys.length && !parsedLoops.length && !parsedPresets.length && p.clear !== true && p.tile === undefined &&
-    pathIn === undefined && pivot === undefined && parallax === undefined
-  if (nothing) fail('Nothing to do: give keyframes, loops, presets, path, pivot, parallax, clear or tile.')
+    pathIn === undefined && pivot === undefined && parallax === undefined && !parsedDrivers.length
+  if (nothing) fail('Nothing to do: give keyframes, loops, presets, path, pivot, parallax, drivers, clear or tile.')
 
   if (p.clear === true) layer.motion = null
   const latest = Math.max(
@@ -286,6 +348,7 @@ function animateOne(layer: Layer, p: Params, shift: number, notes: string[]): vo
   else if (parsedPath) M.setPath(layer, parsedPath.path, parsedPath.object)
   if (pivot !== undefined) M.setPivot(layer, pivot)
   if (parallax !== undefined) M.setParallax(layer, parallax)
+  for (const d of parsedDrivers) M.setDriver(layer, d.key, d.src)
 }
 
 export function animateLayer(layer: Layer, p: Params): Record<string, unknown> {
@@ -316,8 +379,7 @@ export function animateCamera(p: Params): Record<string, unknown> {
   const parsed = keys.map((k, i) => {
     const prop = String(k.property ?? '')
     if (!(CAM_PROPS as readonly string[]).includes(prop)) fail(`keyframes[${i}].property "${prop}" is unknown. Use one of: ${CAM_PROPS.join(', ')}.`)
-    const t = num(k.time, `keyframes[${i}].time`)
-    if (t < 0 || t > MAX_DURATION) fail(`keyframes[${i}].time must be between 0 and ${MAX_DURATION} seconds.`)
+    const t = keyTime(k, `keyframes[${i}]`)
     return { key: prop, t, v: num(k.value, `keyframes[${i}].value`), ease: ease(k.easing, `keyframes[${i}].easing`) }
   })
   if (!parsed.length && p.clear !== true) fail('Nothing to do: give keyframes or clear.')
@@ -425,23 +487,35 @@ export async function exportToPath(path: string, p: Params, job?: JobContext): P
   const format = (ext === 'mp4' || ext === 'webm' || ext === 'gif' ? ext : null) as AnimFormat | null
   if (!format) fail('The file name must end in .mp4, .webm or .gif.')
   if (!formatSupported(format!)) fail(`This system can't record ${format!.toUpperCase()}. Use ${format === 'mp4' ? '.webm' : '.mp4'} or .gif.`)
-  if (!editor.layers.some((l) => l.motion || l.generator) && !editor.motion.camera) fail('Nothing is animated yet. Use animate_layer first.')
+  if (!editor.layers.some((l) => l.motion || l.generator) && !editor.motion.camera && !sequenceOn()) fail('Nothing is animated yet. Use animate_layer first, or put clips in a sequence (edit_sequence).')
   const api = window.sxpaint
   if (!api) fail('Exporting needs the sxpaint desktop app.')
   const scale = p.scale === undefined ? (format === 'gif' ? 0.5 : 1) : Math.min(1, Math.max(0.1, num(p.scale, 'scale')))
   const repeat = p.repeat === undefined ? 1 : Math.min(10, Math.max(1, Math.round(num(p.repeat, 'repeat'))))
   M.pause()
+  // Read before the work starts: what is exported is the animation as it is now.
+  const seq = sequenceOn(), { fps } = editor.motion
+  const heard = !!editor.motion.audio || (seq && mixPlan(editor.motion.sequence!).length > 0)
+  const duration = Math.round(exportLength() * (format === 'gif' ? 1 : repeat) * 1000) / 1000
   const bytes = await exportAnimation({
     format: format!,
     scale,
     repeat,
     background: format === 'gif' && p.transparent === true ? null : '#ffffff',
-    onProgress: job ? (done) => job.progress(done * 0.95, format === 'gif' ? 'encoding frames' : 'recording') : undefined,
+    onProgress: job ? (done) => job.progress(done * 0.95, 'encoding frames') : undefined,
     signal: job?.signal
   })
   job?.progress(0.97, 'writing the file')
   await api!.writeFile(path, bytes)
-  return { saved: path, format, bytes: bytes.length, duration: editor.motion.duration * (format === 'gif' ? 1 : repeat), fps: editor.motion.fps }
+  return {
+    saved: path,
+    format,
+    bytes: bytes.length,
+    duration,
+    fps,
+    ...(seq ? { sequence: true } : {}),
+    ...(heard && format !== 'gif' ? { sound: lastExportHadSound } : {})
+  }
 }
 
 async function pngBytes(c: HTMLCanvasElement): Promise<Uint8Array> {

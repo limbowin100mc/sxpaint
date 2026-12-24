@@ -9,6 +9,7 @@ import {
 import { ui } from '../state/store'
 import type { FileFilter } from '@shared/ipc'
 import { readDocMotion, readLayerMotion } from '../motion/codec'
+import { loadSounds, saveSounds } from '../motion/audio'
 import { cloneDocMotion, cloneMotion, type DocMotion, type LayerMotion } from '../motion/model'
 
 /** Live effects from a file, keeping only well-formed entries. */
@@ -69,6 +70,8 @@ interface SxpFile {
   layers: SxpLayer[]
   /** Timeline settings; present when any layer is animated. */
   motion?: DocMotion
+  /** The soundtrack's bytes and the sequence's videos, pictures and sounds, by asset id. */
+  sounds?: Record<string, { mime: string; data: string }>
 }
 
 function extOf(path: string): string {
@@ -122,9 +125,16 @@ function encodeBmp(canvas: HTMLCanvasElement): Uint8Array {
   return out
 }
 
+/** Finishes 3D layers' pending renders, so a file never holds a preview. */
+async function settle3d(): Promise<void> {
+  const { threeApi } = await import('../three/api')
+  await threeApi.settle()
+}
+
 /** Encodes the flattened image. JPEG and BMP get a white background where transparent. */
 export async function exportImageBytes(format: ExportFormat, quality = 0.92): Promise<Uint8Array> {
   editor.commitPending()
+  await settle3d()
   const opaque = format === 'jpg'
   const flat = editor.flattened(opaque ? { r: 255, g: 255, b: 255, a: 1 } : null)
   switch (format) {
@@ -141,6 +151,7 @@ export async function exportImageBytes(format: ExportFormat, quality = 0.92): Pr
 
 export async function encodeProject(): Promise<Uint8Array> {
   editor.commitPending()
+  await settle3d()
   const layers: SxpLayer[] = []
   for (const l of editor.layers) {
     const png = await canvasToBytes(l.canvas, 'image/png')
@@ -163,7 +174,8 @@ export async function encodeProject(): Promise<Uint8Array> {
       ...(l.generator ? { generator: cloneGenerator(l.generator)! } : {})
     })
   }
-  const animated = layers.some((l) => l.motion || l.generator) || !!editor.motion.camera
+  const animated = layers.some((l) => l.motion || l.generator) || !!editor.motion.camera || !!editor.motion.audio || !!editor.motion.actions?.length || !!editor.motion.sequence
+  const sounds = animated ? saveSounds() : undefined
   const file: SxpFile = {
     format: 'sxpaint',
     version: 1,
@@ -171,7 +183,8 @@ export async function encodeProject(): Promise<Uint8Array> {
     height: editor.height,
     activeIndex: editor.layers.indexOf(editor.activeLayer),
     layers,
-    motion: animated ? cloneDocMotion(editor.motion) : undefined
+    motion: animated ? cloneDocMotion(editor.motion) : undefined,
+    ...(sounds ? { sounds } : {})
   }
   return new TextEncoder().encode(JSON.stringify(file))
 }
@@ -218,6 +231,7 @@ export async function decodeImage(bytes: Uint8Array, mime?: string): Promise<HTM
 async function decodeProject(bytes: Uint8Array): Promise<{ layers: Layer[]; active: number; motion: DocMotion | null }> {
   const file = JSON.parse(new TextDecoder().decode(bytes)) as SxpFile
   if (file.format !== 'sxpaint') throw new Error('This file is not an sxpaint project.')
+  loadSounds(file.sounds)
   const layers: Layer[] = []
   for (const sl of file.layers) {
     const layer = new Layer(file.width, file.height, sl.name, sl.kind === '3d' ? '3d' : 'raster')

@@ -91,37 +91,43 @@ async function readFont(data: Uint8Array, name: string): Promise<Font> {
   }
 }
 
+async function fontFile(font: string | undefined, weight: number, italic: boolean): Promise<{ data: Uint8Array; file: string; name: string }> {
+  const api = window.sxpaint
+  if (!api) throw new Error('3D text needs the sxpaint desktop app.')
+  if (!font) {
+    for (const path of DEFAULT_FONTS) {
+      const file = await api.readFile(path).catch(() => null)
+      if (file) return { data: file.data, file: path, name: file.name.replace(/\.[^.]+$/, '') }
+    }
+    const g = await api.fetchGoogleFontOutline('Inter', weight, italic)
+    return { data: g.data, file: 'Inter', name: 'Inter' }
+  }
+  if (/[\\/]|\.(ttf|otf|woff2?)$/i.test(font)) {
+    const file = await api.readFile(font)
+    if (!file) throw new Error(`Couldn't read ${font}. Check that the font file exists.`)
+    return { data: file.data, file: file.name, name: file.name.replace(/\.[^.]+$/, '') }
+  }
+  const g = await api.fetchGoogleFontOutline(font, weight, italic)
+  return { data: g.data, file: g.family, name: g.family }
+}
+
+/** The file behind a font's name, for whoever reads it elsewhere (a worker). '' is the default font. */
+export async function fontBytes(font: string): Promise<ArrayBuffer> {
+  const f = await fontFile(font || undefined, 700, false)
+  if (f.data[0] === 0x77 && f.data[3] === 0x32) throw new Error(`${f.file} is a WOFF2 file. 3D text needs a .ttf, .otf or .woff font.`)
+  return toArrayBuffer(f.data)
+}
+
 /**
  * A font for outlines: a .ttf, .otf or .woff file path, a Google Fonts family
  * name (downloaded once, then cached), or a heavy system sans when none is named.
  */
 export async function outlineFont(font: string | undefined, weight = 700, italic = false): Promise<{ font: Font; name: string }> {
-  const api = window.sxpaint
-  if (!api) throw new Error('3D text needs the sxpaint desktop app.')
   const key = `${font ?? ''}|${weight}|${italic}`
   const hit = fonts.get(key)
   if (hit) return { font: hit, name: font ?? 'default' }
-  let out: { font: Font; name: string } | null = null
-  if (!font) {
-    for (const path of DEFAULT_FONTS) {
-      const file = await api.readFile(path).catch(() => null)
-      if (file) {
-        out = { font: await readFont(file.data, path), name: file.name.replace(/\.[^.]+$/, '') }
-        break
-      }
-    }
-    if (!out) {
-      const g = await api.fetchGoogleFontOutline('Inter', weight, italic)
-      out = { font: await readFont(g.data, 'Inter'), name: 'Inter' }
-    }
-  } else if (/[\\/]|\.(ttf|otf|woff2?)$/i.test(font)) {
-    const file = await api.readFile(font)
-    if (!file) throw new Error(`Couldn't read ${font}. Check that the font file exists.`)
-    out = { font: await readFont(file.data, file.name), name: file.name.replace(/\.[^.]+$/, '') }
-  } else {
-    const g = await api.fetchGoogleFontOutline(font, weight, italic)
-    out = { font: await readFont(g.data, g.family), name: g.family }
-  }
+  const f = await fontFile(font, weight, italic)
+  const out = { font: await readFont(f.data, f.file), name: f.name }
   fonts.set(key, out.font)
   return out
 }

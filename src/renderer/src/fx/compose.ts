@@ -5,7 +5,7 @@
 
 import { createCanvas, ctx2d, type Rect } from '../engine/geom'
 import { renderMode, type Layer, type LayerFx } from '../engine/layer'
-import { fxKey, restPose, sampleTrack, type DocMotion } from '../motion/model'
+import { channelAt, fxKey, restPose, sampleTrack, type DocMotion } from '../motion/model'
 import { drawPosed, poseOf, posedBounds } from '../motion/render'
 import { acquire, applyFx, backdrop, release, type FxEnv, type FxParams } from './apply'
 import { fxDef } from './defs'
@@ -34,10 +34,15 @@ export function fxParams(l: Layer, f: LayerFx, t: number): FxParams {
   const fallback = (key: string): number | string | undefined => def?.params.find((p) => p.key === key)?.def
   return {
     n: (key) => {
-      const keys = tracks?.[fxKey(f.id, key)]
-      if (keys?.length) return sampleTrack(keys, t)
-      const v = Number(f.params[key] ?? fallback(key))
-      return Number.isFinite(v) ? v : Number(fallback(key)) || 0
+      const k = fxKey(f.id, key)
+      const keys = tracks?.[k]
+      let v: number
+      if (keys?.length) v = sampleTrack(keys, t)
+      else {
+        const n = Number(f.params[key] ?? fallback(key))
+        v = Number.isFinite(n) ? n : Number(fallback(key)) || 0
+      }
+      return l.motion?.drivers?.[k] ? channelAt(l.motion, k, t, v) : v
     },
     s: (key) => String(f.params[key] ?? fallback(key) ?? '')
   }

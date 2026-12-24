@@ -69,9 +69,11 @@ function cameraFor(cam: CamPose, parallax: number): CamPose | null {
 export function poseOf(layer: Layer, t: number, doc: DocMotion): Pose | null {
   const m = layer.motion
   const cam = sampleCamera(doc, t)
-  if (!m && !cam) return null
+  const timed = layer.kind === '3d' && !!layer.scene?.timed?.()
+  if (!m && !cam && !timed) return null
   const p = m ? samplePose(m, t, doc, layer.width, layer.height) : restPose()
   if (m && layer.kind === '3d') p.scene = sampleScene(m, t, doc)
+  if (timed) (p.scene ??= { objects: {}, values: {} }).time = t
   if (cam) p.cam = cameraFor(cam, m?.parallax ?? 1)
   return isRestPose(p) ? null : p
 }

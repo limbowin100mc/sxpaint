@@ -4,3 +4,7 @@ release/
 *.log
 .DS_Store
 .test/
+
+# Native core build tree and the libraries unpacked for it
+native/build/
+native/third_party/

@@ -1,5 +1,6 @@
-import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
+import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron'
 import type { BridgeRequest, BridgeResponse, BridgeStatus, SegmentProgress, SxPaintApi } from '../shared/ipc'
+import type { Strain } from '../shared/power'
 
 function listen<T>(channel: string, cb: (payload: T) => void): () => void {
   const handler = (_e: IpcRendererEvent, payload: T): void => cb(payload)
@@ -25,6 +26,27 @@ const api: SxPaintApi = {
   setDirty: (dirty) => ipcRenderer.send('doc:dirty', dirty),
   setTitle: (title) => ipcRenderer.send('window:title', title),
   quit: () => ipcRenderer.send('app:quit'),
+  getMaterials: () => ipcRenderer.invoke('materials:get'),
+  setMaterials: (list) => ipcRenderer.invoke('materials:set', list),
+  pathForFile: (file) => {
+    try {
+      return webUtils.getPathForFile(file) || null
+    } catch {
+      return null
+    }
+  },
+  listModelSiblings: (path) => ipcRenderer.invoke('model:siblings', path),
+  listAssets: () => ipcRenderer.invoke('assets:list'),
+  getAsset: (id) => ipcRenderer.invoke('assets:get', id),
+  saveAsset: (asset) => ipcRenderer.invoke('assets:save', asset),
+  deleteAsset: (id) => ipcRenderer.invoke('assets:delete', id),
+  blenderInfo: () => ipcRenderer.invoke('blender:info'),
+  blenderRun: (job) => ipcRenderer.invoke('blender:run', job),
+  nativeCall: (header, payload) => ipcRenderer.invoke('native:call', header, payload),
+  nativeStatus: () => ipcRenderer.invoke('native:status'),
+  getPower: (oursMB) => ipcRenderer.invoke('power:get', oursMB),
+  setPower: (mode) => ipcRenderer.invoke('power:set', mode),
+  onPowerStrain: (cb) => listen<Strain>('power:strain', cb),
   getRecentFiles: () => ipcRenderer.invoke('recent:get'),
   addRecentFile: (path) => ipcRenderer.invoke('recent:add', path),
   getAppInfo: () => ipcRenderer.invoke('app:info'),

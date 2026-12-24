@@ -69,6 +69,31 @@ export class History {
     this.savedIndex = this.index
   }
 
+  /**
+   * Joins the entries pushed since `from` (an earlier `index`) into one, so
+   * work made of several kinds of change (scene edits and keyframes, say)
+   * undoes in one step.
+   */
+  squash(from: number, label: string): void {
+    if (from < 0 || from > this.index || this.index - from < 2 || this.index !== this.entries.length) return
+    const parts = this.entries.splice(from)
+    this.index = from
+    if (this.savedIndex > from) this.savedIndex = -1
+    this.entries.push({
+      label,
+      source: parts[0].source,
+      time: parts[parts.length - 1].time,
+      bytes: parts.reduce((n, e) => n + e.bytes, 0),
+      undo: () => {
+        for (let i = parts.length - 1; i >= 0; i--) parts[i].undo()
+      },
+      redo: () => {
+        for (const e of parts) e.redo()
+      }
+    })
+    this.index++
+  }
+
   clear(): void {
     this.entries = []
     this.index = 0

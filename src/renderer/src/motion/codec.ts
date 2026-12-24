@@ -2,10 +2,12 @@
 
 import { newId } from '../engine/geom'
 import { DEFAULT_EASE, isEase } from './easing'
+import { checkExpr } from './expr'
 import {
-  CAM_DEFS, FPS_OPTIONS, MAX_DURATION, OBJ_DEFS, SCENE_DEFS, defaultDocMotion, effectDef, isEmptyMotion, parseChannel, propDef,
-  type CamProp, type DocMotion, type Effect, type EffectType, type Keyframe, type LayerMotion, type MotionPath, type Tracks
+  CAM_DEFS, FPS_OPTIONS, GRAPH_DEF, is3dChannel, MAX_DURATION, OBJ_DEFS, SCENE_DEFS, SHAPE_DEF, actionChannel, defaultDocMotion, effectDef, isEmptyMotion, parseChannel, propDef,
+  type ActionData, type CamProp, type DocAudio, type DocMotion, type Effect, type EffectType, type Keyframe, type LayerMotion, type MotionPath, type StripData, type Tracks
 } from './model'
+import { readSequence } from './sequence'
 
 const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
 const clamp = (n: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, n))
@@ -38,7 +40,47 @@ export function readDocMotion(raw: unknown): DocMotion {
   if (typeof r.loop === 'boolean') d.loop = r.loop
   const cam = readCamera(r.camera)
   if (cam) d.camera = cam
+  const audio = readAudio(r.audio)
+  if (audio) d.audio = audio
+  if (Array.isArray(r.actions)) {
+    const seen = new Set<string>()
+    const actions: ActionData[] = []
+    for (const a of r.actions as Partial<ActionData>[]) {
+      if (!a || typeof a.id !== 'string' || seen.has(a.id) || typeof a.name !== 'string') continue
+      const channels: Tracks = {}
+      for (const [key, keys] of Object.entries((a.channels ?? {}) as Record<string, unknown>)) {
+        const ch = actionChannel(key)
+        if (!ch) continue
+        const good = readKeys(keys, OBJ_DEFS[ch.prop].min, OBJ_DEFS[ch.prop].max)
+        if (good.length) channels[key] = good
+      }
+      seen.add(a.id)
+      actions.push({ id: a.id, name: a.name.slice(0, 80), kind: a.kind === 'pose' ? 'pose' : 'action', length: isNum(a.length) ? clamp(a.length, 0, MAX_DURATION) : 0, channels })
+    }
+    if (actions.length) d.actions = actions.slice(0, 500)
+  }
+  const seq = readSequence(r.sequence)
+  if (seq) d.sequence = seq
   return d
+}
+
+/** A saved soundtrack, if its fields hang together. */
+function readAudio(raw: unknown): DocAudio | undefined {
+  const a = raw as Partial<DocAudio> | null
+  if (!a || typeof a.asset !== 'string' || !a.asset) return undefined
+  const beats = Array.isArray(a.beats) ? a.beats.filter(isNum).map((b) => clamp(b, -MAX_DURATION, MAX_DURATION * 4)).sort((x, y) => x - y).slice(0, 20000) : undefined
+  const peaks = Array.isArray(a.peaks) ? a.peaks.filter(isNum).map((p) => clamp(p, 0, 1)).slice(0, 8000) : undefined
+  return {
+    asset: a.asset,
+    name: typeof a.name === 'string' ? a.name.slice(0, 120) : 'Sound',
+    offset: isNum(a.offset) ? clamp(a.offset, -MAX_DURATION * 4, MAX_DURATION) : 0,
+    gain: isNum(a.gain) ? clamp(a.gain, 0, 2) : 1,
+    length: isNum(a.length) ? clamp(a.length, 0, 3600) : 0,
+    ...(beats?.length ? { beats } : {}),
+    ...(isNum(a.bpm) ? { bpm: clamp(a.bpm, 20, 400) } : {}),
+    ...(isNum(a.beatsPerBar) ? { beatsPerBar: clamp(Math.round(a.beatsPerBar), 1, 16) } : {}),
+    ...(peaks?.length ? { peaks } : {})
+  }
 }
 
 function readPath(raw: unknown): MotionPath | undefined {
@@ -61,8 +103,8 @@ export function readLayerMotion(raw: unknown, is3d: boolean): LayerMotion | null
   for (const [key, keys] of Object.entries((r.tracks ?? {}) as Record<string, unknown>)) {
     const ch = parseChannel(key)
     if (!ch) continue
-    if ((ch.kind === 'obj' || ch.kind === 'scene') && !is3d) continue
-    const d = ch.kind === 'prop' ? propDef(ch.prop) : ch.kind === 'obj' ? OBJ_DEFS[ch.prop] : ch.kind === 'scene' ? SCENE_DEFS[ch.prop] : { min: -1e6, max: 1e6 }
+    if (is3dChannel(ch) && !is3d) continue
+    const d = ch.kind === 'prop' ? propDef(ch.prop) : ch.kind === 'obj' ? OBJ_DEFS[ch.prop] : ch.kind === 'scene' ? SCENE_DEFS[ch.prop] : ch.kind === 'shape' ? SHAPE_DEF : ch.kind === 'geo' ? GRAPH_DEF : { min: -1e6, max: 1e6 }
     const good = readKeys(keys, d.min, d.max)
     if (good.length) m.tracks[key] = good
   }
@@ -93,5 +135,34 @@ export function readLayerMotion(raw: unknown, is3d: boolean): LayerMotion | null
   }
   if (r.pivot && isNum(r.pivot.x) && isNum(r.pivot.y)) m.pivot = { x: r.pivot.x, y: r.pivot.y }
   if (isNum(r.parallax) && r.parallax !== 1) m.parallax = clamp(r.parallax, -5, 5)
+  if (r.drivers && typeof r.drivers === 'object') {
+    for (const [key, src] of Object.entries(r.drivers as Record<string, unknown>)) {
+      const ch = parseChannel(key)
+      if (!ch || typeof src !== 'string' || src.length > 2000 || checkExpr(src)) continue
+      if (is3dChannel(ch) && !is3d) continue
+      ;(m.drivers ??= {})[key] = src
+    }
+  }
+  if (is3d && Array.isArray(r.strips)) {
+    const n = (v: unknown, lo: number, hi: number): number | undefined => (isNum(v) ? clamp(v, lo, hi) : undefined)
+    const strips: StripData[] = []
+    for (const s of r.strips as Partial<StripData>[]) {
+      if (!s || typeof s.action !== 'string' || typeof s.rig !== 'string' || !isNum(s.start)) continue
+      const opt = {
+        repeat: n(s.repeat, 0.01, 1000), speed: n(s.speed, 0.01, 100), influence: n(s.influence, 0, 1),
+        blendIn: n(s.blendIn, 0, MAX_DURATION), blendOut: n(s.blendOut, 0, MAX_DURATION), hold: n(s.hold, 0, MAX_DURATION)
+      }
+      strips.push({
+        id: typeof s.id === 'string' ? s.id : newId('strip'),
+        action: s.action,
+        rig: s.rig,
+        start: clamp(s.start, -MAX_DURATION, MAX_DURATION),
+        ...Object.fromEntries(Object.entries(opt).filter(([, v]) => v !== undefined)),
+        ...(s.mode === 'add' ? { mode: 'add' as const } : {}),
+        ...(s.muted === true ? { muted: true } : {})
+      })
+    }
+    if (strips.length) m.strips = strips.slice(0, 500)
+  }
   return isEmptyMotion(m) && !m.tile ? null : m
 }

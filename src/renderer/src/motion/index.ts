@@ -31,7 +31,7 @@ export function registerMotion(): void {
     { id: 'motion.toggle', label: 'Motion timeline', shortcut: 'Ctrl+Shift+M', group: g, run: M.toggleMotion, checked: isOpen },
     { id: 'motion.play', label: 'Play or pause', shortcut: 'Shift+Space', group: g, run: M.togglePlay, checked: () => M.useMotion.getState().playing },
     { id: 'motion.start', label: 'Go to start', shortcut: 'Home', group: g, run: () => { M.pause(); M.setTime(0) }, enabled: isOpen },
-    { id: 'motion.end', label: 'Go to end', shortcut: 'End', group: g, run: () => { M.pause(); M.setTime(editor.motion.duration) }, enabled: isOpen },
+    { id: 'motion.end', label: 'Go to end', shortcut: 'End', group: g, run: () => { M.pause(); M.setTime(M.span()) }, enabled: isOpen },
     { id: 'motion.prev-frame', label: 'Previous frame', shortcut: ',', group: g, run: () => M.stepFrame(-1), enabled: isOpen },
     { id: 'motion.next-frame', label: 'Next frame', shortcut: '.', group: g, run: () => M.stepFrame(1), enabled: isOpen },
     { id: 'motion.prev-key', label: 'Previous keyframe', shortcut: 'Alt+,', group: g, run: () => M.jumpKey(-1), enabled: isOpen },

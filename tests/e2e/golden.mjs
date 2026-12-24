@@ -23,8 +23,22 @@ export async function pixels(png) {
  * How two images differ: `changed` is the share of pixels where any channel
  * moved by more than `threshold` (0-255), `mean` the average channel difference.
  */
-export async function difference(a, b, threshold = 10) {
-  const [pa, pb] = await Promise.all([pixels(a), pixels(b)])
+/** Averages `block` x `block` squares, so grain doesn't count as change. */
+function blockMeans(p, block) {
+  const w = Math.floor(p.width / block), h = Math.floor(p.height / block)
+  const data = new Float64Array(w * h * 4)
+  for (let y = 0; y < h * block; y++) {
+    for (let x = 0; x < w * block; x++) {
+      const i = (y * p.width + x) * 4, o = (Math.floor(y / block) * w + Math.floor(x / block)) * 4
+      for (let c = 0; c < 4; c++) data[o + c] += p.data[i + c] / (block * block)
+    }
+  }
+  return { width: w, height: h, data }
+}
+
+export async function difference(a, b, threshold = 10, block = 1) {
+  let [pa, pb] = await Promise.all([pixels(a), pixels(b)])
+  if (block > 1 && pa.width === pb.width && pa.height === pb.height) [pa, pb] = [blockMeans(pa, block), blockMeans(pb, block)]
   if (pa.width !== pb.width || pa.height !== pb.height) {
     return { sameSize: false, changed: 1, mean: 255, size: `${pa.width}x${pa.height} vs ${pb.width}x${pb.height}` }
   }
@@ -65,6 +79,6 @@ export async function matchGolden(name, pngBase64, { update = false, limits = SA
     writeFileSync(golden, buf)
     return { written: true }
   }
-  const diff = await difference(readFileSync(golden), buf)
+  const diff = await difference(readFileSync(golden), buf, 10, limits.block ?? 1)
   return { written: false, diff, pass: isSame(diff, limits) }
 }
